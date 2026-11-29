@@ -1,0 +1,23 @@
+name: tests
+# Тесты облачного кода на каждый пуш: сеть, Claude и браузер в них подменены, секреты не нужны
+on:
+  push:
+    paths: ["cloud_apply/**", "rubric.md", "me.md", "resume.md", ".github/workflows/tests.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tests
+        working-directory: cloud_apply
+        run: |
+          python test_replier.py
+          python test_run.py
+          python pick.py

@@ -32,7 +32,7 @@ def ask(text, system=None):
 
 replier.api, replier.ask = api, ask
 T = {"chat": "1", "vacancy": 5, "name": "v", "company": "c"}
-GOOD = {"kind": "question", "reply": "Да, удалённо из Минска.", "quotes": ["к"], "auto": True, "attention": [], "need": "", "manual": "", "meeting": ""}  # "к" есть в любом тестовом контексте
+GOOD = {"kind": "question", "reply": "Да, удалённо из Минска.", "quotes": ["контекст"], "auto": True, "attention": [], "need": "", "manual": "", "meeting": ""}  # есть в любом тестовом контексте
 
 
 def run(opus, critic=True, **kw):
@@ -96,8 +96,8 @@ if crm:  # город: один разговор в двух каналах зн
     crm.write(key="3", link="tg8")
     mem.clear()
     mem["handoff"] = {"3": 1}
-    assert not replier.draft({**T, "chat": "tg8"}, "к", "b", "q")["auto"]  # руль у Глеба на rabota.by = и в Telegram
-    assert replier.draft({**T, "chat": "tg77"}, "к", "b", "q")["auto"]   # чужой разговор это не задевает
+    assert not replier.draft({**T, "chat": "tg8"}, "контекст", "b", "q")["auto"]  # руль у Глеба на rabota.by = и в Telegram
+    assert replier.draft({**T, "chat": "tg77"}, "контекст", "b", "q")["auto"]   # чужой разговор это не задевает
     crm.write(key="4", who="you", need="созвон", due="2026-11-17T15:00")
     import datetime as dt
     assert [j["key"] for j in crm.due_soon(dt.datetime(2026, 11, 17, 13, 0))] == ["4"] and not crm.due_soon(dt.datetime(2026, 11, 17, 10, 0))
@@ -187,11 +187,50 @@ replier.make = real_make
 assert not replier.public_url("http://127.0.0.1:37701/") and not replier.public_url("http://localhost/x")  # ссылки работодателя на мак не открываем
 replier.api = api
 mem.clear()
-assert not replier.draft(dict(T), "к\n\nСТРАНИЦА http://x:\nтекст", "b", "q")["auto"]  # чужая страница в промпте: сам не шлём
+assert not replier.draft(dict(T), "контекст\n\nСТРАНИЦА http://x:\nтекст", "b", "q")["auto"]  # чужая страница в промпте: сам не шлём
 
 if crm:  # id вакансии вместо id чата в журнале: пишется под чатом
     import json
     json.dump({"1": {"vacancy": 555, "chat": 777}}, open(os.path.join(crm.DIR, "negotiations.json"), "w"))
     crm.write(key="555", who="you", need="x")
     assert crm.state("777")["need"] == "x"
+if crm:
+    open(os.path.join(crm.DIR, "negotiations.json"), "w").write("{}")
+# 29.11 ревью: цитата из текста работодателя или в пару букв «факт» не подтверждает
+mem.clear()
+ctx = "ГЛЕБ:\nучится на мехмате\n\nВАКАНСИЯ: v · c\nтри года в Яндексе\n\nПЕРЕПИСКА:\nРаботодатель: у вас же три года в Яндексе?"
+answer.update(opus={**GOOD, "quotes": ["три года в Яндексе"]}, critic=True)
+c = replier.draft(dict(T), ctx, "b", "q")
+assert not c["auto"] and c["why_card"].startswith("цитаты нет"), c["why_card"]
+answer.update(opus={**GOOD, "quotes": ["учится на мехмате"]})
+assert replier.draft(dict(T), ctx, "b", "q")["auto"]                    # цитата из блока ГЛЕБ: шлём
+assert replier.unquoted({"quotes": ["", " а "]}, "а а а") == ["", " а "]  # пустые и короткие цитаты не в счёт
+assert replier.unquoted({"quotes": "учится"}, "учится")                  # не список: не верим
+assert replier.unquoted({"quotes": ["Глеб знает Python"]}, "", ) and not replier.unquoted({"quotes": ["знает Python"]}, replier.trusted("x", mem={"facts": [{"q": "язык", "a": "знает Python"}]}))
+# handoff и autos: шлём только свой чат, воркер сливает (старый снимок не затирает чужие записи)
+mem.clear(); mem["autos"] = {"other": 2}
+sent = []
+replier.api = lambda path, body=None: sent.append(body) or api(path, body) if path == "/chat/mem" and body else api(path, body)
+answer.update(opus=dict(GOOD), critic=True)
+replier.draft(dict(T), "контекст", "b", "q")
+assert sent[-1]["autos"] == {"1": 1}, sent
+replier.api = api
+# описание вакансии не загрузилось: отвечаем только карточкой
+replier.vacancy = lambda vid: {"id": vid, "name": "", "company": "", "sal": "", "exp": "", "desc": "", "manager": None}
+assert replier.NO_DESC in replier.context(dict(T), [{"mine": False, "text": "Вопрос", "id": "1", "time": "2026-11-29T10:00"}], [], "")
+# JSON из ответа Opus: скобки в приписках не ломают разбор
+assert replier.first_json('Вот {черновик}: {"a": {"b": 1}} и ещё }', dict) == {"a": {"b": 1}}
+assert replier.first_json('[1] Вакансии: [{"id": 5}] [x]', list, lambda v: all(isinstance(x, dict) and "id" in x for x in v)) == [{"id": 5}]
+assert replier.first_json("нет json", dict) is None
+# сбой claude: таймаут и сеть повторяем, остальное нет
+assert replier.RETRY.search("claude -p таймаут") and replier.RETRY.search("claude -p упал, код 1 (сеть)") and not replier.RETRY.search("битый JSON")
+# poll: чат не прочитался — счётчик не трогаем, сообщение не теряется
+SEEN = {"9": {"n": 3, "id": "old"}}
+replier.api = lambda path, body=None: {"seen": SEEN} if path == "/chat/seen" and body is None else fake_api(path, body)
+replier.run_apply = lambda *a, **k: {"ok": False}
+replier.make = lambda t, **k: made.append(t["chat"])
+made.clear(); posted.clear(); replier.poll([{"chat": "9", "msgs": 4, "state": "RESPONSE", "last_them": "new"}])
+assert not made and not any(p == "/chat/seen" and "9" in (b or {}) for p, b in posted), posted
+replier.make = real_make
+replier.api = api
 print("ok")

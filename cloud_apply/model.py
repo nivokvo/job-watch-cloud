@@ -20,7 +20,14 @@ ROLES = {"dev": r"engineer|developer|разработчик|программис
          "analyst": r"аналитик|analyst"}
 RULE = r"мониторинг|сверк|проверк|аудит|контрол|отч[её]т"
 JUNIOR = r"стаж[её]р|junior|джун|начинающ|ученик|без опыта|intern|студент"
-RATE = {"BYR": 1, "BYN": 1, "RUR": 1 / 29, "USD": 3.2, "EUR": 3.5}
+RATE = ((r"BYN|BYR|Br|бел", 1), (r"USD|\$", 3.2), (r"EUR|€", 3.5), (r"RUR|RUB|₽|руб", 1 / 29), (r"KZT|₸", 0.0065))  # в BYN; без валюты BYN
+
+
+def pay_byn(sal):
+    """Нижняя граница зарплаты в BYN: «от 1 500 Br», «2 500–3 000 руб.», «1000 $». 29.11: re.match не видел «от», \xa0 рвал число, ₽ шёл как BYN."""
+    s = re.sub(r"\s+", "", sal or "")  # \s в str ловит и неразрывный, и узкий пробел
+    m = re.search(r"\d+", s)
+    return float(m.group()) * next((r for p, r in RATE if re.search(p, s, re.I)), 1) if m else 0
 # Стартовые веса заданы руками 11.11 (вклад в логит шанса): студент без стажа, рынок hh. На ~50 исходах обучение
 # с нуля ничего не находит, поэтому модель стартует отсюда и отходит от этих чисел, только когда данные настаивают.
 PRIOR_BIAS = -1.4  # шанс около 20% у «средней» вакансии
@@ -58,8 +65,7 @@ def feats(v):
     text = name + " " + (v.get("desc") or "")[:600].lower()
     exp = v.get("exp") or "noExperience"
     hours = " ".join(v.get("hours") or [])
-    m = re.match(r"(\d+)\D*(\d*)\s*(\w+)?", (v.get("sal") or "").replace(" ", "").replace(" ", ""))
-    pay = float(m.group(1)) * RATE.get((m.group(3) or "BYN").upper(), 1) if m else 0
+    pay = pay_byn(v.get("sal"))
     f = {"exp_1_3": exp == "between1And3", "exp_3plus": exp in ("between3And6", "moreThan6"),
          "by": bool(re.search(BY_RE, v.get("area") or "")), "remote": "REMOTE" in (v.get("formats") or []),
          "flex": bool(re.search(r"FLEXIBLE|HOURS_[2-6]\b", hours)), "rule": bool(re.search(RULE, text)),

@@ -23,13 +23,38 @@ run.score = lambda vs: {v["id"]: {"score": 9, "letter": "письмо", "resume"
 run.apply = lambda v, sc: applied.append(v["id"]) or next(replies)
 run.main()
 assert applied == [1, 2], applied                                    # после капчи дальше не откликаемся
-assert [r["applied"] for r in verdict[0]] == [True, False]             # вердикт ушёл по обеим, остальные ждут следующего прогона
-assert verdict[0][1]["apply_reason"] == "captcha"
+assert len(verdict) == 2 and [r["applied"] for v in verdict for r in v] == [True, False]  # вердикт по каждой сразу, остальные ждут следующего прогона
+assert verdict[1][0]["apply_reason"] == "captcha"
 
 applied.clear(), verdict.clear()
 replies = iter([{"ok": True}] * 9)
 run.CLOUD_PER_DAY = 3
 run.main()
 assert applied == [1, 2, 3], applied                                 # дневной лимит облака
-assert verdict[0][3]["apply_reason"] == "дневной лимит облачных откликов"
+assert [r for v in verdict for r in v][3]["apply_reason"] == "дневной лимит облачных откликов"
+
+applied.clear(), verdict.clear()                                       # время прогона кончилось: новых откликов не начинаем
+replies = iter([{"ok": True}] * 9)
+run.CLOUD_PER_DAY, run.BUDGET = 7, -1
+run.main()
+assert applied == [] and {r["apply_reason"] for v in verdict for r in v} == {"прогон кончился по времени"}
+run.BUDGET = 35 * 60
+
+fails = []                                                             # воркер не ответил на вердикт: копим и шлём со следующим
+def flaky(path, body=None):
+    if path == "/verdict" and not fails:
+        fails.append(1)
+        raise RuntimeError("воркер не ответил")
+    return curl(path, body)
+run.curl = flaky
+applied.clear(), verdict.clear()
+replies = iter([{"ok": True}] * 9)
+run.main()
+assert [r["id"] for v in verdict for r in v] == [1, 2, 3, 4], verdict
+run.curl = curl
+assert run.safe("captcha") == "captcha" and run.safe("unknown: {\"html\": \"<div>\"}") == "unknown: см. в боте"
+assert run.score.__name__ == "<lambda>"
+import model
+assert model.pay_byn("от 1 500 BYN") == 1500 and model.pay_byn("2\xa0500 – 3\u202f000 Br") == 2500
+assert abs(model.pay_byn("58000 ₽") - 2000) < 1 and model.pay_byn("1000 $") == 3200 and model.pay_byn("") == 0
 print("ok")

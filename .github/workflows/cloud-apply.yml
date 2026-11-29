@@ -19,7 +19,7 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45  # 29.11: Opus до 15 мин + 7 откликов с паузой 3 мин не влезали в 20; run.py сам не начинает отклики после 35 мин
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
