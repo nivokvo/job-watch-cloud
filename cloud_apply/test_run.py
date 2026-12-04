@@ -67,6 +67,19 @@ assert applied == [] and len(calls) == 1, calls
 run.CLOUD_PER_DAY = 7
 run.score = lambda vs: {v["id"]: {"score": 9, "letter": "письмо", "resume": run.RESUMES[0]} for v in vs}
 
+# 04.12 порог 6 (Глеб): шестёрка откликается сама, пятёрка — только по выбору модели (здесь слотов модели нет)
+applied.clear(), verdict.clear()
+run.score = lambda vs: {v["id"]: {"score": {1: 6, 2: 5}.get(v["id"], 4), "letter": "письмо", "resume": run.RESUMES[0]} for v in vs}
+saved = run.pick.MODEL_PER_DAY
+run.pick.MODEL_PER_DAY = 0
+replies = iter([{"ok": True}] * 9)
+run.main()
+run.pick.MODEL_PER_DAY = saved
+assert applied == [1], applied
+rows = {r["id"]: r for v in verdict for r in v}
+assert rows[1]["pick"] == "opus" and rows[2]["pick"] is None and not rows[2]["good"], rows
+run.score = lambda vs: {v["id"]: {"score": 9, "letter": "письмо", "resume": run.RESUMES[0]} for v in vs}
+
 fails = []                                                             # воркер не ответил на вердикт: копим и шлём со следующим
 def flaky(path, body=None):
     if path == "/verdict" and not fails:

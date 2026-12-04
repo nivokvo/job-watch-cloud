@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """Откликаться или нет: одно правило для мака и облака.
-Opus решает по score (7+). Модель добавляет до MODEL_PER_DAY своих откликов среди 5-6:
+Opus решает по score (6+). Модель добавляет до MODEL_PER_DAY своих откликов с оценкой 5:
 чем выше её шанс приглашения, тем чаще берёт. Шанс показываем в Telegram только после экзамена на новых откликах (GATE)."""
 import datetime, random, re
 import model
 
-MIN_SCORE = 7  # копия в code/cloud/worker.js (MIN_SCORE): меняй обе
+MIN_SCORE = 6  # 04.12 Глеб: порог 6 (5-6 отвечают в 15% против 8% у 7, research/2026-12-04-рубрика.md); копия в code/cloud/worker.js: меняй обе
 RESERVE_8 = 2  # последние слоты дня держим только для 8+, мак и облако
 MODEL_MIN = 5
 MODEL_PER_DAY = 3
@@ -95,12 +95,13 @@ if __name__ == "__main__":  # самопроверка
     w = {"base": 0.2, "auc": None, "bias": model.PRIOR_BIAS, "w": dict(model.PRIOR)}
     assert worth({"sal": ""}, {"score": 8}, w=w) == "opus"
     assert worth({"sal": "400 BYN"}, {"score": 9}, w=w) == "opus"
-    assert worth({"sal": ""}, {"score": 6}, model_today=3, w=w) is None
+    assert worth({"sal": ""}, {"score": 6}, model_today=3, w=w) == "opus"  # 04.12: шестёрка откликается сама
+    assert worth({"sal": ""}, {"score": 5}, model_today=MODEL_PER_DAY, w=w) is None  # пятёрка — только по выбору модели и пока есть слоты
     dev = {"name": "Senior Python разработчик", "exp": "between3And6", "resp": 20}
     easy = {"name": "Стажёр, модератор данных", "exp": "noExperience", "formats": ["REMOTE"], "resp": 5}
-    take = lambda v: sum(worth(v, {"score": 6}, w=w) == "model" for _ in range(400))
+    take = lambda v: sum(worth(v, {"score": 5}, w=w) == "model" for _ in range(400))
     assert take(dev) < 60 < 340 < take(easy), (take(dev), take(easy))
-    assert worth(easy, {"score": 6, "why": "выезды: 36 точек"}, w=w) is None
+    assert worth(easy, {"score": 5, "why": "выезды: 36 точек"}, w=w) is None
     assert worth({"name": "Python-разработчик (чат-боты, LLM)", "sal": ""}, {"score": 8}, w=w) == "opus"
     assert chance(easy, w) is None and chance(easy, {**w, "auc": 0.7}) > 0.3
     # 04.12 ИСХ №3: 50+ откликов и старше 3 дней не отвечают, 9+ пробуем всегда
