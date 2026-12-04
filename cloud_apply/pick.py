@@ -23,9 +23,6 @@ AI = re.compile(r"(?<![а-яёa-z0-9])(?:ИИ|(?i:нейросет\w*|chatgpt|gp
 PROHIBIT = re.compile(r"запрет\w*|запрещ\w*|нельзя")
 NEG = re.compile(r"(?:^|\s)не\s+(?:указ|назв|запрещ)|нет\s+запрет|запрет\w*[^.;!?]{0,30}\bнет\b")
 BAD = r"посредник|реферал"
-# 29.11 НЕ ЕГО СФЕРЫ (Глеб): маркетплейсы, карточки товаров, контент-менеджер, SMM, ассистент/помощник. Режем по названию
-# вакансии до всякой оценки: ни Opus, ни модель шанса, ни облако не должны тратить на это отклик.
-NO_GO = r"маркетплейс|wildberries|\bozon\b|озон|\bwb\b|карточ|контент.?менеджер|\bsmm\b|смм|ассистент|помощник"
 
 
 def pays(sal):
@@ -65,8 +62,6 @@ def chance(v, w=None):
 
 def worth(v, sc, model_today=0, w=None):
     """'opus', 'model' или None."""
-    if re.search(NO_GO, v.get("name") or "", re.I):
-        return None
     s = sc.get("score") or 0
     why = sc.get("why") or ""
     if not pays(v.get("sal")) or re.search(BAD, why, re.I) or bans_ai(why):
@@ -106,9 +101,6 @@ if __name__ == "__main__":  # самопроверка
     take = lambda v: sum(worth(v, {"score": 6}, w=w) == "model" for _ in range(400))
     assert take(dev) < 60 < 340 < take(easy), (take(dev), take(easy))
     assert worth(easy, {"score": 6, "why": "выезды: 36 точек"}, w=w) is None
-    assert worth({"name": "Ассистент менеджера маркетплейсов (WB и Ozon)", "sal": ""}, {"score": 9}, w=w) is None
-    assert worth({"name": "Специалист по карточкам товаров и отзывам", "sal": ""}, {"score": 9}, w=w) is None
-    assert worth({"name": "Контент-менеджер / редактор", "sal": ""}, {"score": 9}, w=w) is None
     assert worth({"name": "Python-разработчик (чат-боты, LLM)", "sal": ""}, {"score": 8}, w=w) == "opus"
     assert chance(easy, w) is None and chance(easy, {**w, "auc": 0.7}) > 0.3
     # 04.12 ИСХ №3: 50+ откликов и старше 3 дней не отвечают, 9+ пробуем всегда
