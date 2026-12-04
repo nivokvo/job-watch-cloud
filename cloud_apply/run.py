@@ -109,6 +109,15 @@ def main():
         if not sc:
             continue
         good = pick.worth(v, sc, picked)
+        # 04.12: Opus изредка отдаёт 7+ без письма (gh 27.11, оценки 8 и 9). Повторяем, только если есть слот и время;
+        # FORMAT просит письмо для 5+, поэтому повторяем и для модельных 5-6, а не только для 7+.
+        if good and not sc.get("letter") and left > 0 and time.time() - start < BUDGET and (sc.get("score") or 0) >= pick.MODEL_MIN:
+            try:
+                again = score([v]).get(v["id"]) or {}
+            except Exception:
+                again = {}
+            sc = {**sc, **{k: again[k] for k in ("letter", "resume") if again.get(k)}}
+            scores[v["id"]] = sc
         picked += good == "model"
         res = {"id": v["id"], "score": sc.get("score"), "why": sc.get("why"), "resume": sc.get("resume"), "letter": sc.get("letter"), "good": bool(good), "pick": good}
         if good and sc.get("letter"):
@@ -128,7 +137,9 @@ def main():
                 res["applied"] = bool(a.get("ok")) and not DRY
                 res["apply_reason"] = str(a.get("reason") or "")[:150]
                 left -= 1 if res["applied"] else 0
-        print(v["id"], sc.get("score"))
+        elif good:
+            res["apply_reason"] = "Opus не прислал письмо"
+        print(v["id"], sc.get("score"), safe(res.get("apply_reason") or ""))  # причина в публичный лог: без неё 27.11 не было видно, почему 8 и 9 не откликнулись
         results.append(res)
         pending.append(res)
         verdict(pending)  # 29.11: по ходу, а не в конце: job, убитый по таймауту, терял вердикт, и следующий прогон откликался повторно

@@ -2,7 +2,7 @@
 """Откликаться или нет: одно правило для мака и облака.
 Opus решает по score (7+). Модель добавляет до MODEL_PER_DAY своих откликов среди 5-6:
 чем выше её шанс приглашения, тем чаще берёт. Шанс показываем в Telegram только после экзамена на новых откликах (GATE)."""
-import random, re
+import datetime, random, re
 import model
 
 MIN_SCORE = 7  # копия в code/cloud/worker.js (MIN_SCORE): меняй обе
@@ -11,8 +11,18 @@ MODEL_MIN = 5
 MODEL_PER_DAY = 3
 GATE = 0.6  # AUC главного экзамена (model.live): прогноз записан при отклике, итог пришёл позже; 0.5 = монетка
 PAY_FLOOR = 0  # 20.11 Глеб: фильтра по зарплате нет, подработки бывают дешёвые, отбирает сам
+# 04.12 по архиву (227 откликов): у вакансий с 50+ откликами 0 ответов человека из 33, у старше 3 дней 0 из 16,
+# у свежих с откликами меньше 50 — 18 из 125. Такие не берём, кроме оценки 9+ (ИСХ №3).
+RESP_MAX = 50
+AGE_MAX = 3
+CROWD_OK = 9
 RATES = ((r"BYN|Br", 29), (r"USD|\$", 80), (r"EUR|€", 90), (r"KZT|₸", 0.15), (r"RUR|RUB|₽|руб", 1))
-BAD = r"посредник|реферал|запрет"
+# 04.12: запрет режем, только когда рядом целое слово ИИ (или синоним) и нет отрицания (ЖС №10, ревью 05.12).
+# «запрет ИИ не указан», «ИИ не запрещён», «запрета ИИ нет» — не запрет; «запрет на публикации» — не про ИИ.
+AI = re.compile(r"(?<![а-яёa-z0-9])(?:ИИ|(?i:нейросет\w*|chatgpt|gpt|ai|искусственн\w*\s+интеллект\w*))(?![а-яёa-z0-9])")
+PROHIBIT = re.compile(r"запрет\w*|запрещ\w*|нельзя")
+NEG = re.compile(r"(?:^|\s)не\s+(?:указ|назв|запрещ)|нет\s+запрет|запрет\w*[^.;!?]{0,30}\bнет\b")
+BAD = r"посредник|реферал"
 # 29.11 НЕ ЕГО СФЕРЫ (Глеб): маркетплейсы, карточки товаров, контент-менеджер, SMM, ассистент/помощник. Режем по названию
 # вакансии до всякой оценки: ни Opus, ни модель шанса, ни облако не должны тратить на это отклик.
 NO_GO = r"маркетплейс|wildberries|\bozon\b|озон|\bwb\b|карточ|контент.?менеджер|\bsmm\b|смм|ассистент|помощник"
@@ -22,6 +32,29 @@ def pays(sal):
     nums = [int(x) for x in re.findall(r"\d+", re.sub(r"[\s  ]", "", sal or ""))]
     rate = next((r for p, r in RATES if re.search(p, sal or "")), None)
     return not nums or not rate or max(nums) * rate >= PAY_FLOOR
+
+
+def age(pub):
+    """Сколько дней вакансия опубликована (по дате, минское время): пустая или битая дата = 0."""
+    try:
+        return ((datetime.datetime.utcnow() + datetime.timedelta(hours=3)).date() - datetime.date.fromisoformat((pub or "")[:10])).days
+    except (TypeError, ValueError):
+        return 0
+
+
+def bans_ai(why):
+    """Работодатель запрещает ИИ: такая вакансия не для автоматизации."""
+    t = why or ""
+    if re.search(r"договорн\w*\s+запрет\w*\s+автоматизац\w*", t, re.I):  # так это называет рубрика: режем осознанно
+        return True
+    for m in PROHIBIT.finditer(t):
+        pre, post = t[max(0, m.start() - 50):m.start()], t[m.end():m.end() + 50]
+        if not (AI.search(post) or AI.search(pre)):
+            continue
+        seg = pre[-8:] + t[m.start():m.end()] + post  # отрицание считаем только у самой пары, не у соседней фразы
+        if not NEG.search(seg):
+            return True
+    return False
 
 
 def chance(v, w=None):
@@ -35,7 +68,10 @@ def worth(v, sc, model_today=0, w=None):
     if re.search(NO_GO, v.get("name") or "", re.I):
         return None
     s = sc.get("score") or 0
-    if not pays(v.get("sal")) or re.search(BAD, sc.get("why") or "", re.I):
+    why = sc.get("why") or ""
+    if not pays(v.get("sal")) or re.search(BAD, why, re.I) or bans_ai(why):
+        return None
+    if s < CROWD_OK and ((v.get("resp") or 0) >= RESP_MAX or age(v.get("pub")) > AGE_MAX):
         return None
     if s >= MIN_SCORE:
         return "opus"
@@ -65,7 +101,7 @@ if __name__ == "__main__":  # самопроверка
     assert worth({"sal": ""}, {"score": 8}, w=w) == "opus"
     assert worth({"sal": "400 BYN"}, {"score": 9}, w=w) == "opus"
     assert worth({"sal": ""}, {"score": 6}, model_today=3, w=w) is None
-    dev = {"name": "Senior Python разработчик", "exp": "between3And6", "resp": 300}
+    dev = {"name": "Senior Python разработчик", "exp": "between3And6", "resp": 20}
     easy = {"name": "Стажёр, модератор данных", "exp": "noExperience", "formats": ["REMOTE"], "resp": 5}
     take = lambda v: sum(worth(v, {"score": 6}, w=w) == "model" for _ in range(400))
     assert take(dev) < 60 < 340 < take(easy), (take(dev), take(easy))
@@ -75,4 +111,27 @@ if __name__ == "__main__":  # самопроверка
     assert worth({"name": "Контент-менеджер / редактор", "sal": ""}, {"score": 9}, w=w) is None
     assert worth({"name": "Python-разработчик (чат-боты, LLM)", "sal": ""}, {"score": 8}, w=w) == "opus"
     assert chance(easy, w) is None and chance(easy, {**w, "auc": 0.7}) > 0.3
+    # 04.12 ИСХ №3: 50+ откликов и старше 3 дней не отвечают, 9+ пробуем всегда
+    old = (datetime.date.today() - datetime.timedelta(days=5)).isoformat()
+    assert worth({"sal": "", "resp": 49}, {"score": 8}, w=w) == "opus"
+    assert worth({"sal": "", "resp": 300}, {"score": 8}, w=w) is None
+    assert worth({"sal": "", "pub": old}, {"score": 8}, w=w) is None
+    assert worth({"sal": "", "pub": ""}, {"score": 8}, w=w) == "opus"
+    assert worth({"sal": "", "resp": 300}, {"score": 9}, w=w) == "opus"
+    assert worth({"sal": "", "pub": old}, {"score": 9}, w=w) == "opus"
+    # 04.12 ЖС №10 и ревью 05.12: отрицание — не запрет, запрет без ИИ рядом — не про ИИ, синонимы ИИ и договорной запрет — режем
+    for why, cut in (("запрет автоматизации", False), ("запрет на публикации в компании", False),
+                     ("ИИ не запрещён", False), ("запрета ИИ нет", False), ("формат и запрет ИИ не указан", False),
+                     ("нейросети запрещены", True), ("запрет использования ChatGPT", True), ("договорной запрет автоматизации", True),
+                     ("возможен запрет ИИ", True), ("запрещено использовать ИИ", True), ("ИИ использовать запрещено", True),
+                     ("нет запрета на ИИ", False)):
+        assert bans_ai(why) == cut, why
+    assert worth({"sal": ""}, {"score": 8, "why": "формат и запрет ИИ не указан"}, w=w) == "opus"
+    assert worth({"sal": ""}, {"score": 8, "why": "возможен запрет ИИ"}, w=w) is None
+    assert worth({"sal": ""}, {"score": 8, "why": "запрещено использовать ИИ"}, w=w) is None
+    assert worth({"sal": ""}, {"score": 8, "why": "ИИ использовать запрещено"}, w=w) is None
+    assert worth({"sal": ""}, {"score": 8, "why": "запрет автоматизации"}, w=w) == "opus"
+    assert worth({"sal": ""}, {"score": 8, "why": "нейросети запрещены"}, w=w) is None
+    assert worth({"sal": ""}, {"score": 8, "why": "договорной запрет автоматизации"}, w=w) is None
+    assert age(20261204) == 0  # pub бывает числом
     print("ok")

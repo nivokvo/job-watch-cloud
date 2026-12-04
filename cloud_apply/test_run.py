@@ -40,6 +40,33 @@ run.main()
 assert applied == [] and {r["apply_reason"] for v in verdict for r in v} == {"прогон кончился по времени"}
 run.BUDGET = 35 * 60
 
+# 04.12: Opus отдал 7+ без письма (gh 27.11, оценки 8 и 9): просим письмо ещё раз и не теряем отклик
+applied.clear(), verdict.clear()
+calls = []
+def two_step(vs):
+    calls.append([v["id"] for v in vs])
+    return {v["id"]: ({"score": 9, "resume": run.RESUMES[0]} if len(calls) == 1 else
+                      {"score": 9, "letter": "письмо", "resume": run.RESUMES[0]}) for v in vs}
+run.score = two_step
+replies = iter([{"ok": True}] * 9)
+run.main()
+assert applied == [1, 2, 3, 4] and len(calls) == 5, calls                 # одно оценивание пачки и повтор письма для каждой
+applied.clear(), verdict.clear()
+run.score = lambda vs: {v["id"]: {"score": 9, "resume": run.RESUMES[0]} for v in vs}  # письма нет и во второй раз
+run.main()
+assert applied == [] and {r["apply_reason"] for v in verdict for r in v} == {"Opus не прислал письмо"}
+applied.clear(), verdict.clear()                                        # слотов нет: письмо второй раз не просим
+calls = []
+run.CLOUD_PER_DAY = 0
+def no_letter(vs):
+    calls.append(1)
+    return {v["id"]: {"score": 9, "resume": run.RESUMES[0]} for v in vs}
+run.score = no_letter
+run.main()
+assert applied == [] and len(calls) == 1, calls
+run.CLOUD_PER_DAY = 7
+run.score = lambda vs: {v["id"]: {"score": 9, "letter": "письмо", "resume": run.RESUMES[0]} for v in vs}
+
 fails = []                                                             # воркер не ответил на вердикт: копим и шлём со следующим
 def flaky(path, body=None):
     if path == "/verdict" and not fails:
