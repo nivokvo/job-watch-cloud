@@ -233,4 +233,43 @@ made.clear(); posted.clear(); replier.poll([{"chat": "9", "msgs": 4, "state": "R
 assert not made and not any(p == "/chat/seen" and "9" in (b or {}) for p, b in posted), posted
 replier.make = real_make
 replier.api = api
+# 04.12 пилот вместо бесплатного тестового: правило уходит модели, условия лежат фактом в me.md, такой ответ сам не уходит
+me = open(os.path.join(replier.ROOT, "me.md"), encoding="utf-8").read()
+assert "первый этап 300 BYN за 5 дней" in me and "80–150 BYN в месяц" in me, "условия пилота не в me.md"
+assert "месячная ставка" in me  # сопровождение не зарплата (блокер 3)
+assert replier.PILOT.search(replier.PROMPT) and "2 час" in replier.PROMPT  # правило и граница «до 2 часов» в промпте
+prompts = []
+replier.ask = lambda text, system=None: prompts.append(text) or ({"ok": True} if system else dict(answer["opus"]))
+ctx = "ГЛЕБ:\n" + me + "\n\nВАКАНСИЯ: v · c\nу нас пилотный проект\n\nПЕРЕПИСКА:\nРаботодатель: Соберите отчёт по нашим данным, часов на 6."
+mem.clear()
+answer.update(opus={**GOOD, "kind": "question", "quotes": ["первый этап 300 BYN за 5 дней"],
+                     "reply": "Могу вместо этого пилот: первый этап 300 BYN за 5 дней, оплата по акту на счёт в банке РБ. Или сделаю короткое тестовое до 2 часов."}, critic=True)
+c = replier.draft(dict(T), ctx, "b", "q")
+assert "первый этап 300 BYN за 5 дней" in c["reply"] and not c["auto"] and c["why_card"] == "пилот: руль у Глеба", c["why_card"]
+assert not c["handoff"] and "handoff" not in mem  # пилот не уводит чат к Глебу навсегда
+assert "первый этап 300 BYN за 5 дней" in prompts[0]  # условия из me.md и правило дошли до модели одним промптом
+for text in ("Платный пробный этап: 300 BYN за 5 дней, оплата по акту.",  # перефразировки без слова «пилот» (блокер 1)
+             "Можно сделать оплачиваемый первый этап: 300 BYN, 5 дней.",
+             "Готов взяться за pilot: 300 BYN за 5 дней.",
+             "Соберу отчёт за 300 BYN за 5 дней, оплата по акту.",
+             "Дальше сопровождение 80–150 BYN в месяц, если понадобится.",
+             ["Платный пробный этап 300 BYN за 5 дней"]):  # список вместо строки: тоже ловим
+    answer.update(opus={**GOOD, "kind": "question", "quotes": ["контекст"], "reply": text}, critic=True)
+    c = replier.draft(dict(T), "контекст", "b", "q")
+    assert not c["auto"] and c["why_card"].startswith("пилот"), (text, c["why_card"])
+mem.clear()
+answer.update(opus={**GOOD, "reply": "Да, удалённо из Минска. Что за проект?", "quotes": ["только полная удалёнка"]}, critic=True)
+c = replier.draft(dict(T), ctx, "b", "q")  # «пилотный проект» в вакансии, денег и срока в ответе нет: обычный путь
+assert c["auto"] and not c["handoff"] and "handoff" not in mem, c["why_card"]
+mem.clear()
+answer.update(opus={**GOOD, "kind": "question", "quotes": ["контекст"], "reply": "Пилот: 300 BYN за 5 дней."}, critic=True)
+assert not replier.draft(dict(T), ctx, "b", "q")["auto"]
+answer.update(opus={**GOOD, "reply": "Да, сделаю за полчаса и пришлю.", "quotes": ["для тестов и стажировок — сразу"]}, critic=True)
+c = replier.draft(dict(T), ctx, "b", "q")  # после карточки с пилотом следующий обычный ответ идёт как обычно
+assert c["auto"] and "handoff" not in mem, c["why_card"]
+mem.clear(); prompts.clear()
+answer.update(opus={**GOOD, "reply": "Да, сделаю за полчаса и пришлю.", "quotes": ["контекст"]}, critic=True)
+c = replier.draft(dict(T), "контекст", "b", "q")
+assert c["auto"] and not replier.PILOT.search(c["reply"])  # короткое тестовое: пилот не предлагаем, отвечаем как раньше
+replier.ask = ask
 print("ok")
