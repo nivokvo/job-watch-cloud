@@ -60,20 +60,24 @@ def chance(v, w=None):
     return model.p(v, w) if w and (w.get("auc") or 0) >= GATE else None
 
 
-def worth(v, sc, model_today=0, w=None):
-    """'opus', 'model' или None."""
+def verdict(v, sc, model_today=0, w=None):
+    """('opus'|'model'|None, почему отказали). worth() отдаёт только первый элемент; 05.12: отказ 6+ больше не молчит."""
     s = sc.get("score") or 0
     why = sc.get("why") or ""
-    if not pays(v.get("sal")) or re.search(BAD, why, re.I) or bans_ai(why):
-        return None
+    if not pays(v.get("sal")):
+        return None, "оплата не подходит"
+    if re.search(BAD, why, re.I):
+        return None, "посредник или реферал"
+    if bans_ai(why):
+        return None, "запрет ИИ"
     if s < CROWD_OK and ((v.get("resp") or 0) >= RESP_MAX or age(v.get("pub")) > AGE_MAX):
-        return None
+        return None, "50+ откликов или старше 3 дней"
     if s >= MIN_SCORE:
-        return "opus"
+        return "opus", ""
     if s < MODEL_MIN or model_today >= MODEL_PER_DAY:
-        return None
+        return None, "ниже 5 или слоты модели кончились"
     if re.search(r"(?<!без )(?<!нет )выезд|(?<!без )разъезд", sc.get("why") or "", re.I):  # пробный отклик только на удалёнку: 20.11 ушёл на обход точек в Борисове
-        return None
+        return None, "выезды"
     w = w or model.load()
     p = None
     try:  # на маке решает LLM-предсказатель по архиву (code/llm_model.py), в облаке и при его сбое логрегрессия
@@ -84,10 +88,15 @@ def worth(v, sc, model_today=0, w=None):
     if p is None:
         p = model.p({**v, "llm": sc}, w) if w else None  # оценка Opus (часы, автоматизация) тоже признак модели
     if p is None:
-        return None
+        return None, "нет весов модели"
     # чем выше шанс, тем чаще берём: при шансе в 1.5 раза выше среднего всегда, при среднем в 2 случаях из 3.
     # Слабые тоже иногда пробуем, иначе модель никогда не узнает, что ошибалась
-    return "model" if random.random() < p / (1.5 * w["base"]) else None
+    return ("model", "") if random.random() < p / (1.5 * w["base"]) else (None, "модель не выбрала")
+
+
+def worth(v, sc, model_today=0, w=None):
+    """'opus', 'model' или None."""
+    return verdict(v, sc, model_today, w)[0]
 
 
 if __name__ == "__main__":  # самопроверка
@@ -127,4 +136,8 @@ if __name__ == "__main__":  # самопроверка
     assert worth({"sal": ""}, {"score": 8, "why": "нейросети запрещены"}, w=w) is None
     assert worth({"sal": ""}, {"score": 8, "why": "договорной запрет автоматизации"}, w=w) is None
     assert age(20261204) == 0  # pub бывает числом
+    # 05.12: причина отказа 6+ видна, а не только None
+    assert verdict({"sal": ""}, {"score": 8}, w=w) == ("opus", "")
+    assert verdict({"sal": "", "resp": 300}, {"score": 8}, w=w) == (None, "50+ откликов или старше 3 дней")
+    assert verdict({"sal": ""}, {"score": 8, "why": "запрещено использовать ИИ"}, w=w) == (None, "запрет ИИ")
     print("ok")
