@@ -108,7 +108,7 @@ def main():
         sc = scores.get(v["id"])
         if not sc:
             continue
-        good = pick.worth(v, sc, picked)
+        good, why_no = pick.verdict(v, sc, picked)
         # 04.12: Opus изредка отдаёт 6+ без письма (gh 27.11, оценки 8 и 9). Повторяем, только если есть слот и время;
         # FORMAT просит письмо для 5+, поэтому повторяем и для модельной 5, а не только для 6+.
         if good and not sc.get("letter") and left > 0 and time.time() - start < BUDGET and (sc.get("score") or 0) >= pick.MODEL_MIN:
@@ -119,7 +119,7 @@ def main():
             sc = {**sc, **{k: again[k] for k in ("letter", "resume") if again.get(k)}}
             scores[v["id"]] = sc
         picked += good == "model"
-        res = {"id": v["id"], "score": sc.get("score"), "why": sc.get("why"), "resume": sc.get("resume"), "letter": sc.get("letter"), "good": bool(good), "pick": good}
+        res = {"id": v["id"], "score": sc.get("score"), "why": sc.get("why"), "resume": sc.get("resume"), "letter": sc.get("letter"), "good": bool(good), "pick": good, "no": why_no}
         if good and sc.get("letter"):
             if left <= 0:
                 res["apply_reason"] = "дневной лимит облачных откликов"
