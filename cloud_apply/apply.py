@@ -279,6 +279,36 @@ def raise_resumes():
             ctx.close()
 
 
+def stats():
+    """Аналитика резюме, только чтение: показы, просмотры и приглашения по видимым резюме. Глеб разрешил 05.12, раз в неделю."""
+    import re, html
+    with sync_playwright() as pw:
+        ctx = launch(pw, False)
+        try:
+            if not logged_in(ctx):
+                return out(ok=False, reason="not_logged_in")
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            page.goto(f"{BASE}/applicant/resumes", wait_until="domcontentloaded")
+            page.wait_for_timeout(7000)
+            cards = page.locator('[data-qa="resume"]').evaluate_all(
+                "els => els.filter(e => !e.innerText.includes('Сделать видимым')).map(e => [(e.querySelector('[data-qa^=\"resume-card-link-\"]') || {dataset: {}}).dataset.qa, (e.querySelector('[data-qa=\"resume-title\"]') || {}).innerText || '']).filter(x => x[0])")
+            res = {}
+            for qa, title in cards:
+                h = qa.removeprefix("resume-card-link-")
+                time.sleep(11)
+                r = ctx.request.get(f"{BASE}/applicant/resumeview/history?resumeHash={h}")
+                if not r.ok or "account/login" in r.url or "captcha" in r.url:
+                    return out(ok=False, reason=f"stats {r.status}")  # отказ сайта: без повторов, следующая попытка через неделю
+                m = re.search(r'id="HH-Lux-InitialState"[^>]*>(.*?)</template>', r.text(), re.S)
+                d = json.loads(html.unescape(m.group(1)), strict=False) if m else {}
+                c3 = lambda c: [c["shownCount"], c["viewCount"], c["invitationCount"]]  # показы, просмотры, приглашения
+                res[h] = {"title": title.strip(), "weeks": [{"start": w["weekStart"], "me": c3(w["resume"]), "p50": c3(w["resumeByGradeProfessionP50counter"])}
+                                                            for w in (d.get("applicantResumeActivity") or {}).get("weeks", [])]}
+            out(ok=True, resumes=res)
+        finally:
+            ctx.close()
+
+
 def suitable():
     """«Подходящие вакансии» rabota.by для каждого видимого резюме (подбор самого сайта, его видят и работодатели)."""
     import re, html
@@ -446,6 +476,8 @@ if __name__ == "__main__":
         suitable()
     elif cmd == ["raise"]:
         raise_resumes()
+    elif cmd == ["stats"]:
+        stats()
     elif cmd == ["probe"] and len(sys.argv) == 3:
         probe(sys.argv[2])
     else:
