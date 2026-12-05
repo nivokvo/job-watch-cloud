@@ -1,27 +1,43 @@
 # job-watch-cloud
 
-I'm a second-year math student in Minsk, and an agent looks for remote work for me. Its main part is a Python daemon on my MacBook. This repo is the half that runs on GitHub Actions while the laptop is asleep, plus the rules and data both halves share.
+**English.** I'm Gleb, a second-year math student in Minsk. This repo is the cloud half of an LLM agent that looks for remote work for me: it scores job postings against a rules file with Claude Opus, writes a cover letter, applies, and answers employers' chat messages. It runs on GitHub Actions and a Cloudflare Worker while my laptop sleeps. Since 5 October it has sent 227 applications. A person answered 23 of them, and there are no offers yet. Tests run on every push, and the live numbers are at https://nivokvo.github.io/job-agent/. I write the tasks, rules and checks; Claude Code writes the code.
 
-Live numbers from its logs: https://nivokvo.github.io/job-agent/
+## Что это
 
-## How it works
+Агент ищет мне удалённую работу. Демон на ноутбуке читает новые вакансии, а когда ноутбук спит, то же делают Cloudflare Worker и GitHub Actions из этого репозитория. Для каждой вакансии Claude Opus ставит оценку по файлу правил `rubric.md` и пишет сопроводительное письмо. Отклик отправляет headless-браузер. Ответы работодателей в чате агент читает целиком и отвечает сам, если вопрос простой.
 
-A Cloudflare Worker checks rabota.by for new postings while the Mac is offline, and a cheap model (Gemini) filters out the obvious misses. When something scores 5 or more, the Worker starts `cloud-apply.yml`. `cloud_apply/run.py` then asks Claude Opus to score the posting against `rubric.md` and write a cover letter, and `cloud_apply/apply.py` applies through a headless browser. It applies at most 7 times a day from here, waits a few minutes between applications, and never sends one without a letter: before clicking submit it checks that the letter text is actually in the form.
+Цифры на 5 декабря, из логов: 227 откликов с 5 октября, на 23 из них человек ответил по существу, офферов 0. Живая страница с графиками обновляется раз в час: https://nivokvo.github.io/job-agent/
 
-`cloud-chats.yml` runs every 20 minutes and handles replies from employers. `cloud_apply/replier.py` reads the whole chat, and Opus drafts an answer using only facts from `me.md` and `resume.md`. A second Opus call checks the draft for invented facts and new promises. The bot sends the reply itself only if that check passes, the reply is short, and it has written fewer than 3 messages in that chat. Everything else becomes a Telegram card with buttons, and I decide. Once an employer invites me to an interview, sends a test task or an offer, the bot stops writing in that chat and leaves it to me.
+## Как устроены ответы работодателям
 
-It does not solve captchas. When rabota.by shows one, applications pause and I finish them by hand.
+1. `cloud_apply/replier.py` читает весь чат. Однажды бот написал в уже закрытую вакансию, после этого другого порядка нет.
+2. Opus пишет черновик, используя только факты из `me.md` и `resume.md`.
+3. Вторая проверка Opus ищет в черновике выдуманные факты и новые обещания.
+4. Сам бот отправляет ответ, только если проверка пройдена, ответ короткий и в этом чате он написал меньше трёх сообщений. Остальное приходит мне в Telegram карточкой с кнопками.
+5. Приглашение на собеседование, тестовое и оффер агент сам не обрабатывает: чат остаётся мне.
 
-## Files
+Капчу агент не решает. Когда rabota.by показывает её, отклики встают на паузу, и я дописываю их руками.
 
-- `rubric.md`: the only copy of the scoring rules and the letter rules.
-- `resume.md`, `me.md`: what the bot is allowed to say about me.
-- `cloud_apply/pick.py`: decides whether to apply. Opus 7+ always, plus up to 3 postings a day that scored 5 or 6, picked by the model below so it keeps learning.
-- `cloud_apply/model.py`, `model.json`: a small logistic regression that predicts invitations. It starts from hand-set weights because there are only 7 positive outcomes so far. Opus's own 0 to 10 fit score ranked invitations worse than a coin flip (AUC 0.41).
-- `cloud_apply/test_replier.py`: tests for the auto-reply safeguards. Run with `python3 cloud_apply/test_replier.py`.
+## Тесты
 
-Keys and the browser session live in GitHub Secrets. Logs here are public, so the scripts print only ids and numbers.
+Тесты в `cloud_apply/test_replier.py` и `test_run.py` проверяют защиты автоответа: письмо без текста не отправляется, выдуманный факт блокирует ответ, лимит сообщений в чате соблюдается. Сеть, Claude и браузер в тестах подменены, ключи не нужны. Запуск: `python3 cloud_apply/test_replier.py` и `python3 cloud_apply/test_run.py`. GitHub Actions гоняет их на каждый пуш (`.github/workflows/tests.yml`).
 
-## Contact
+## Что агент о себе измерил
 
-If you hire juniors for ML, LLM or agent work remotely: nivokvo@icloud.com, Telegram @nivokvo.
+- Оценка Opus «насколько вакансия подходит» не предсказывает приглашения: AUC 0,497 на 204 откликах с понятным исходом (монета даёт 0,5).
+- Маленькая логистическая регрессия `cloud_apply/model.py` с ручными стартовыми весами даёт 0,632 на проверке по кускам. Положительных исходов 25, поэтому один новый ответ заметно двигает цифру.
+- Оба числа пересчитываются каждый день и лежат в `model.json`.
+
+## Файлы
+
+- `rubric.md`: единственная копия правил оценки и писем.
+- `resume.md`, `me.md`: что бот вправе сказать обо мне.
+- `cloud_apply/pick.py`: решает, откликаться ли. Оценка 6 и выше идёт в отклик, плюс до трёх в день из пограничных, которые выбирает модель.
+- `cloud_apply/run.py`, `apply.py`, `replier.py`: оценка и письмо, отклик, ответы в чате.
+- `.github/workflows/`: отклики, проверка чатов раз в 20 минут, тесты.
+
+Ключи и сессия браузера лежат в GitHub Secrets. Логи здесь публичные, поэтому скрипты печатают только номера и числа.
+
+## Контакты
+
+Telegram @nivokvo, почта nivokvo@icloud.com. Ищу удалённую работу джуна: ML, LLM, агенты, тестирование, данные.
