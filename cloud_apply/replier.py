@@ -39,6 +39,21 @@ PILOT = re.compile(r"пилот(?!н)|pilot|пробн\w*\s+этап|перв\w+
 RETRY = re.compile(r"limit|overload|429|529|таймаут|сеть|ECONN|ETIMEDOUT|proxy|не прочитался|воркер не ответил", re.I)  # Claude не запускался, упал по времени или сеть: повторяем
 # с этих строк в промпте начинается текст чужих людей (вакансия, переписка, письмо, имя собеседника); всё до них пишет код из файлов Глеба
 UNTRUSTED = re.compile(r"\n(?:ВАКАНСИЯ|СОБЕСЕДНИК|ОТ|КАНАЛ|ПЕРЕПИСКА)\b")
+# правило проекта: MNIST-сеть делал не Глеб. 14-18.11 она ушла в 4 холодных письмах: текст с ней людям не отправляем ни в одном канале
+MNIST = re.compile(r"mnist|digit recognition network", re.I)
+
+
+def stop_text(text, where=""):
+    """Одна общая проверка перед отправкой человеку: True = отправку отменяем, в лог «стоп: MNIST в тексте», Глебу тихая строка."""
+    if not MNIST.search(text or ""):
+        return False
+    log("стоп: MNIST в тексте", where)
+    try:  # на маке: строка в watch.log и одно тихое сообщение; в облаке core нет, там только строка в лог
+        import core
+        core.stop_note(where)
+    except Exception:
+        pass
+    return True
 
 
 def key():
@@ -602,6 +617,9 @@ def send_key(d):
 def send(d):
     """Единственное место отправки в rabota.by (автоответ и кнопка Глеба): прямо перед Enter продлеваем аренду
     и перечитываем чат. Ответ уже там = ушёл; работодатель написал ещё = переписываем; любой сбой = карточка «не ушло»."""
+    if stop_text((d.get("reply") or "") + " " + (d.get("button") or ""), "чат " + str(d.get("chat"))):
+        api("/chat/done", {"chat": d["chat"], "ok": False, "why": "стоп: MNIST в тексте"})
+        return
     try:
         ok, why = deliver(d)
     except Exception as e:

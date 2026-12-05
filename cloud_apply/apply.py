@@ -13,6 +13,7 @@ raise                              поднять в поиске все рез�
 """
 import json, os, re, sys, time
 from patchright.sync_api import sync_playwright
+import replier  # общий предохранитель: текст с MNIST-сетью людям не уходит (правило проекта)
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 PROFILE = os.path.join(DIR, "browser-profile")
@@ -127,6 +128,8 @@ def choose_resume(page, title):
 
 
 def apply(vid, resume, letter, dry=False, manual=False):
+    if replier.stop_text(letter or "", f"письмо {vid}"):
+        return out(ok=False, reason="letter_has_mnist")
     with sync_playwright() as pw:
         ctx = launch(pw, manual)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
@@ -340,6 +343,8 @@ def say(chat_id, path, wait=True, key=None):
     text = open(path).read().strip()
     if PLACEHOLDER.search(text):
         return out(ok=False, reason="text_has_placeholder")
+    if replier.stop_text(text, f"чат {chat_id}"):
+        return out(ok=False, reason="text_has_mnist")
     with sync_playwright() as pw:
         ctx = launch(pw, False)
         try:
@@ -368,6 +373,8 @@ def say(chat_id, path, wait=True, key=None):
 
 def click(chat_id, label):
     """Нажать кнопку бота работодателя (анкета «Да/Нет» и т.п.) и убедиться, что ответ ушёл."""
+    if replier.stop_text(label, f"кнопка {chat_id}"):
+        return out(ok=False, reason="text_has_mnist")
     with sync_playwright() as pw:
         ctx = launch(pw, False)
         try:
