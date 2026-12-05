@@ -78,9 +78,11 @@ replier.ask = lambda text, system=None: (calls.append(text) or {**GOOD, "reply":
 c = replier.draft(dict(T), "контекст", "b", "Вы работаете удалённо?")
 assert not c["auto"] and len(calls) == 2  # после повтора Telegram остался и цитаты нет в блоках: карточка
 replier.ask = ask
-assert replier.tg_extra({"reply": "пишите в тг"}, "вы работаете?") and replier.tg_extra({"reply": "tg: @x"}, "?") and replier.tg_extra({"reply": "в телеге"}, "?")
-assert not replier.tg_extra({"reply": "в тг"}, "созвонимся?") and replier.tg_extra({"reply": "в тг"}, "список связанных задач")
-assert replier.tg_extra({"reply": "Telegram"}, "meeting в пятницу") and not replier.tg_extra({"reply": "Telegram"}, "скиньте файл")
+assert replier.tg_extra({"reply": "пишите в тг"}, "вы работаете?") and replier.tg_extra({"reply": "мой tg @nivokvo"}, "?") and replier.tg_extra({"reply": "в телеге отвечаю быстрее"}, "?")
+# 05.12: Telegram как технология не контакт: ответ про ботов не должен уходить в карточку «лишний Telegram»
+assert not replier.tg_extra({"reply": "Делаю ботов в Telegram, своего Telegram-бота «Билет БЖД» собрал сам: t.me/bilet_bzd_bot"}, "Расскажите о проектах")
+assert not replier.tg_extra({"reply": "пишите в тг"}, "созвонимся?") and replier.tg_extra({"reply": "пишите в тг"}, "список связанных задач")
+assert replier.tg_extra({"reply": "Я в Telegram, @nivokvo"}, "meeting в пятницу") and not replier.tg_extra({"reply": "Я в Telegram, @nivokvo"}, "скиньте файл")
 mem.clear()
 # 05.12: Telegram в ответе только если просили контакт, созвон или файл
 mem.clear()
@@ -90,7 +92,7 @@ c = replier.draft(dict(T), "контекст", "b", "Вы работаете у�
 assert not c["auto"] and c["why_card"] == "лишний Telegram"
 c = replier.draft(dict(T), "контекст", "b", "Оставьте, пожалуйста, контакт для связи")
 assert c["auto"]
-assert not replier.tg_extra({"reply": "Да, удалённо."}, "q") and replier.tg_extra({"reply": "пишите t.me/x"}, "вы работаете?")
+assert not replier.tg_extra({"reply": "Да, удалённо."}, "q") and replier.tg_extra({"reply": "пишите t.me/nivokvo"}, "вы работаете?")
 mem.clear()
 c = run({"quotes": []})                                                  # ответ без цитат: проверять кодом нечего, карточка
 assert not c["auto"] and c["why_card"] == "нет цитат"
