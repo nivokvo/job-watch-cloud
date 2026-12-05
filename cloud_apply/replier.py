@@ -431,6 +431,19 @@ def last_text(msgs):
     return re.sub(r"\s+", " ", m["text"])[:300] if m else ""
 
 
+STALE_DAYS = 14  # 01.12 бот ответил на приглашение от 26.08 (97 дней): такое решает только Глеб
+
+
+def stale(msgs, days=STALE_DAYS):
+    """Последнее сообщение работодателя старше N дней: сами не отвечаем, отдаём карточкой."""
+    m = next((x for x in reversed(msgs) if not x["mine"] and (x.get("text") or "").strip()), None)
+    try:
+        at = datetime.datetime.strptime((m or {}).get("time", "")[:16], "%Y-%m-%dT%H:%M")
+    except ValueError:
+        return False
+    return (datetime.datetime.now() - at).days >= days
+
+
 def remember(d, ok):
     """Ответ ушёл по кнопке Глеба: кладём пару вопрос-ответ в базу, бот берёт из неё факты и тон."""
     if ok and not d.get("auto") and d.get("q"):  # дописывает воркер: параллельный процесс не затрёт чужую запись
@@ -615,6 +628,15 @@ def poll(topics):
                 b = last_employer(msgs)
                 upd[c]["id"] = b
                 if not msgs or msgs[-1]["mine"] or not b or b == (seen.get(c) or {}).get("id"):
+                    continue
+                if stale(msgs):  # 05.12: приглашение от 26.08 получило автоответ через 97 дней
+                    upd[c]["id"] = b
+                    log("чат", c, "старое сообщение, отдал карточкой")
+                    with contextlib.suppress(Exception):
+                        api("/chat/draft", {"vacancy": t.get("vacancy") or 0, "name": t.get("name") or "", "company": t.get("company") or "", "chat": c, "kind": "question",
+                                            "summary": f"Сообщение старше {STALE_DAYS} дней, сам не отвечаю: посмотри, актуально ли", "attention": [], "reply": "",
+                                            "button": "", "solution": "", "manual": "", "meeting": "", "need": "", "auto": False,
+                                            "why_card": "старое сообщение", "basis": b, "q": ""})
                     continue
                 make(t)
                 api("/chat/seen", upd)  # после разбора: упал или убит по таймауту посреди make — сообщение не помечено и вернётся

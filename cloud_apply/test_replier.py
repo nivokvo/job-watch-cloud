@@ -273,3 +273,12 @@ c = replier.draft(dict(T), "контекст", "b", "q")
 assert c["auto"] and not replier.PILOT.search(c["reply"])  # короткое тестовое: пилот не предлагаем, отвечаем как раньше
 replier.ask = ask
 print("ok")
+
+# 05.12: старое сообщение работодателя сами не отвечаем, отдаём карточкой (01.12 ответили на приглашение от 26.08, 97 дней)
+def _t(days):
+    return (replier.datetime.datetime.now() - replier.datetime.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M")
+assert replier.stale([{"mine": False, "text": "приходите", "time": _t(97)}]) is True
+assert replier.stale([{"mine": False, "text": "приходите", "time": _t(2)}]) is False
+assert replier.stale([{"mine": False, "text": "приходите", "time": ""}]) is False
+assert replier.stale([{"mine": True, "text": "наш ответ", "time": _t(96)}, {"mine": False, "text": "старое", "time": _t(97)}]) is True  # смотрим на последнее слово работодателя
+print("ok stale")
