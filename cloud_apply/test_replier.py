@@ -57,6 +57,40 @@ assert run({}, edit="ИП нет", fact=True)["auto"]                         # 
 c = run({"quotes": ["три года в Яндексе"]})                               # цитаты нет в блоках: факт выдуман, карточка
 assert not c["auto"] and c["why_card"].startswith("цитаты нет")
 assert run({"quotes": [" КОНТЕКСТ "]})["auto"]                           # цитата есть (регистр и пробелы не в счёт): шлём
+# 05.12: длинный ответ анкеты (до 700) уходит сам, обычный длиннее 450 нет
+mem.clear()
+assert run({"kind": "form", "reply": "я" * 600})["auto"]
+mem.clear()
+assert not run({"reply": "я" * 600})["auto"]
+# 05.12: первый ответ с Telegram, второй вызов чистый: уходит сам, предохранители смотрят на новый текст
+calls = []
+def ask2(text, system=None):
+    if system:
+        return {"ok": True, "why": ""}
+    calls.append(text)
+    return dict({**GOOD, "reply": "Да, удалённо. Я в Telegram, @nivokvo."} if len(calls) == 1 else {**GOOD, "reply": "Да, удалённо."})
+replier.ask = ask2
+mem.clear()
+c = replier.draft(dict(T), "контекст", "b", "Вы работаете удалённо?")
+assert len(calls) == 2 and c["auto"] and c["reply"] == "Да, удалённо." and "TELEGRAM" in calls[1].upper()
+calls.clear(); mem.clear()
+replier.ask = lambda text, system=None: (calls.append(text) or {**GOOD, "reply": "Да, удалённо. Я в Telegram, @nivokvo.", "quotes": ["чужое"]}) if not system else {"ok": True, "why": ""}
+c = replier.draft(dict(T), "контекст", "b", "Вы работаете удалённо?")
+assert not c["auto"] and len(calls) == 2  # после повтора Telegram остался и цитаты нет в блоках: карточка
+replier.ask = ask
+assert replier.tg_extra({"reply": "пишите в тг"}, "вы работаете?") and replier.tg_extra({"reply": "tg: @x"}, "?") and replier.tg_extra({"reply": "в телеге"}, "?")
+assert not replier.tg_extra({"reply": "в тг"}, "созвонимся?") and replier.tg_extra({"reply": "в тг"}, "список связанных задач")
+assert replier.tg_extra({"reply": "Telegram"}, "meeting в пятницу") and not replier.tg_extra({"reply": "Telegram"}, "скиньте файл")
+mem.clear()
+# 05.12: Telegram в ответе только если просили контакт, созвон или файл
+mem.clear()
+tgr = {"reply": "Да, удалённо. Я в Telegram, @nivokvo."}
+answer.update(opus={**GOOD, **tgr}, critic=True)
+c = replier.draft(dict(T), "контекст", "b", "Вы работаете удалённо?")
+assert not c["auto"] and c["why_card"] == "лишний Telegram"
+c = replier.draft(dict(T), "контекст", "b", "Оставьте, пожалуйста, контакт для связи")
+assert c["auto"]
+assert not replier.tg_extra({"reply": "Да, удалённо."}, "q") and replier.tg_extra({"reply": "пишите t.me/x"}, "вы работаете?")
 mem.clear()
 c = run({"quotes": []})                                                  # ответ без цитат: проверять кодом нечего, карточка
 assert not c["auto"] and c["why_card"] == "нет цитат"
