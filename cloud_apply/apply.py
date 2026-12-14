@@ -265,7 +265,8 @@ def raise_resumes():
             page.wait_for_timeout(8000)
             raised = 0
             # 05.12: сайт сменил вёрстку (data-qa="resume-update-button" пропал), подъём молча не работал с октября: ищем по подписи
-            btns = page.get_by_text(re.compile(r"^\s*поднять в поиске\s*$", re.I)).locator("visible=true")
+            # 14.12: в подписи неразрывный пробел («Поднять в\xa0поиске»), а locator("visible=true") искал потомков: кнопок всегда 0
+            btns = page.locator("a:visible, button:visible").filter(has_text=re.compile(r"^\s*поднять\s+в\s+поиске\s*$", re.I))
             while raised < 8 and btns.count():
                 n = btns.count()
                 btns.first.click()
@@ -275,7 +276,7 @@ def raise_resumes():
                     break
             page.reload(wait_until="domcontentloaded")
             page.wait_for_timeout(6000)
-            nxt = sorted(set(re.findall(r"Поднять в\s(\d\d:\d\d)", page.inner_text("body"))))
+            nxt = sorted(set(re.findall(r"Поднять\s+в\s+(\d\d:\d\d)", page.inner_text("body"))))
             if not raised and not nxt:
                 return out(ok=False, reason="raise_not_found")  # ни кнопки, ни времени следующего подъёма: вёрстка снова сменилась
             out(ok=True, raised=raised, next=nxt)
