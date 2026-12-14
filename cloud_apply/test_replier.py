@@ -31,6 +31,7 @@ def ask(text, system=None):
 
 
 replier.api, replier.ask = api, ask
+replier.RABOTA_AUTO = True  # проверки ниже про путь автоответа; правило 14.12 (rabota.by не отвечает сам) проверяется в конце файла
 T = {"chat": "1", "vacancy": 5, "name": "v", "company": "c"}
 GOOD = {"kind": "question", "reply": "Да, удалённо из Минска.", "quotes": ["контекст"], "auto": True, "attention": [], "need": "", "manual": "", "meeting": ""}  # есть в любом тестовом контексте
 
@@ -271,25 +272,25 @@ replier.make = real_make
 replier.api = api
 # 04.12 пилот вместо бесплатного тестового: правило уходит модели, условия лежат фактом в me.md, такой ответ сам не уходит
 me = open(os.path.join(replier.ROOT, "me.md"), encoding="utf-8").read()
-assert "первый этап 300 BYN за 5 дней" in me and "80–150 BYN в месяц" in me, "условия пилота не в me.md"
+assert "первый этап за 5 дней" in me and "сопровождение" in me, "условия пилота не в me.md"
 assert "месячная ставка" in me  # сопровождение не зарплата (блокер 3)
 assert replier.PILOT.search(replier.PROMPT) and "2 час" in replier.PROMPT  # правило и граница «до 2 часов» в промпте
 prompts = []
 replier.ask = lambda text, system=None: prompts.append(text) or ({"ok": True} if system else dict(answer["opus"]))
 ctx = "ГЛЕБ:\n" + me + "\n\nВАКАНСИЯ: v · c\nу нас пилотный проект\n\nПЕРЕПИСКА:\nРаботодатель: Соберите отчёт по нашим данным, часов на 6."
 mem.clear()
-answer.update(opus={**GOOD, "kind": "question", "quotes": ["первый этап 300 BYN за 5 дней"],
-                     "reply": "Могу вместо этого пилот: первый этап 300 BYN за 5 дней, оплата по акту на счёт в банке РБ. Или сделаю короткое тестовое до 2 часов."}, critic=True)
+answer.update(opus={**GOOD, "kind": "question", "quotes": ["первый этап за 5 дней"],
+                     "reply": "Могу вместо этого пилот: первый этап 1111 BYN за 5 дней, оплата по акту на счёт в банке РБ. Или сделаю короткое тестовое до 2 часов."}, critic=True)
 c = replier.draft(dict(T), ctx, "b", "q")
-assert "первый этап 300 BYN за 5 дней" in c["reply"] and not c["auto"] and c["why_card"] == "пилот: руль у Глеба", c["why_card"]
+assert "первый этап 1111 BYN за 5 дней" in c["reply"] and not c["auto"] and c["why_card"] == "пилот: руль у Глеба", c["why_card"]
 assert not c["handoff"] and "handoff" not in mem  # пилот не уводит чат к Глебу навсегда
-assert "первый этап 300 BYN за 5 дней" in prompts[0]  # условия из me.md и правило дошли до модели одним промптом
-for text in ("Платный пробный этап: 300 BYN за 5 дней, оплата по акту.",  # перефразировки без слова «пилот» (блокер 1)
-             "Можно сделать оплачиваемый первый этап: 300 BYN, 5 дней.",
-             "Готов взяться за pilot: 300 BYN за 5 дней.",
-             "Соберу отчёт за 300 BYN за 5 дней, оплата по акту.",
-             "Дальше сопровождение 80–150 BYN в месяц, если понадобится.",
-             ["Платный пробный этап 300 BYN за 5 дней"]):  # список вместо строки: тоже ловим
+assert "первый этап за 5 дней" in prompts[0]  # условия из me.md и правило дошли до модели одним промптом
+for text in ("Платный пробный этап: 1111 BYN за 5 дней, оплата по акту.",  # перефразировки без слова «пилот» (блокер 1)
+             "Можно сделать оплачиваемый первый этап: 1111 BYN, 5 дней.",
+             "Готов взяться за pilot: 1111 BYN за 5 дней.",
+             "Соберу отчёт за 1111 BYN за 5 дней, оплата по акту.",
+             "Дальше сопровождение 2222–3333 BYN в месяц, если понадобится.",
+             ["Платный пробный этап 1111 BYN за 5 дней"]):  # список вместо строки: тоже ловим
     answer.update(opus={**GOOD, "kind": "question", "quotes": ["контекст"], "reply": text}, critic=True)
     c = replier.draft(dict(T), "контекст", "b", "q")
     assert not c["auto"] and c["why_card"].startswith("пилот"), (text, c["why_card"])
@@ -298,7 +299,7 @@ answer.update(opus={**GOOD, "reply": "Да, удалённо из Минска. 
 c = replier.draft(dict(T), ctx, "b", "q")  # «пилотный проект» в вакансии, денег и срока в ответе нет: обычный путь
 assert c["auto"] and not c["handoff"] and "handoff" not in mem, c["why_card"]
 mem.clear()
-answer.update(opus={**GOOD, "kind": "question", "quotes": ["контекст"], "reply": "Пилот: 300 BYN за 5 дней."}, critic=True)
+answer.update(opus={**GOOD, "kind": "question", "quotes": ["контекст"], "reply": "Пилот: 1111 BYN за 5 дней."}, critic=True)
 assert not replier.draft(dict(T), ctx, "b", "q")["auto"]
 answer.update(opus={**GOOD, "reply": "Да, сделаю за полчаса и пришлю.", "quotes": ["для тестов и стажировок — сразу"]}, critic=True)
 c = replier.draft(dict(T), ctx, "b", "q")  # после карточки с пилотом следующий обычный ответ идёт как обычно
@@ -318,3 +319,35 @@ assert replier.stale([{"mine": False, "text": "приходите", "time": _t(2
 assert replier.stale([{"mine": False, "text": "приходите", "time": ""}]) is False
 assert replier.stale([{"mine": True, "text": "наш ответ", "time": _t(96)}, {"mine": False, "text": "старое", "time": _t(97)}]) is True  # смотрим на последнее слово работодателя
 print("ok stale")
+
+# 14.12: Глеб отвечает работодателям на rabota.by сам. Чат без префикса: ни отправки, ни кнопки; карточка только на приглашение, тестовое, анкету, оффер, время созвона
+replier.RABOTA_AUTO = False
+sent = []
+replier.send = lambda d: sent.append(d)
+real_make2 = replier.make
+replier.holding = lambda c: True
+mem.clear(); posted.clear()
+answer.update(opus={**GOOD}, critic=True)
+c = replier.draft(dict(T), "контекст", "b", "q")                             # обычный вопрос в чате rabota.by
+assert not c["auto"] and not posted and "autos" not in mem, (c, posted)       # ни карточки, ни автоответа
+for kw in ({"kind": "invite"}, {"kind": "test"}, {"kind": "form"}, {"kind": "offer"}, {"meeting": "2026-12-20T15:00+03:00"}):
+    mem.clear(); posted.clear()
+    answer.update(opus={**GOOD, **kw}, critic=True)
+    c = replier.draft(dict(T), "контекст", "b", "q")
+    assert not c["auto"] and [p for p, _ in posted] == ["/chat/draft"] and posted[0][1]["reply"], (kw, posted)  # карточка с черновиком, не отправка
+mem.clear(); posted.clear()
+answer.update(opus={**GOOD}, critic=True)
+c = replier.draft(dict(T), "контекст", "b", "q", invited=True)               # отклик в статусе приглашения: карточка
+assert not c["auto"] and [p for p, _ in posted] == ["/chat/draft"]
+mem.clear(); posted.clear()
+c = replier.draft({**T, "chat": "mail7"}, "контекст", "b", "q")              # почта: как раньше, сам
+assert c["auto"] and [p for p, _ in posted] == ["/chat/draft"] and mem["autos"] == {"mail7": 1}
+mem.clear(); posted.clear()
+c = replier.draft({**T, "chat": "tg7"}, "контекст", "b", "q")                # Telegram: как раньше
+assert c["auto"] and [p for p, _ in posted] == ["/chat/draft"]
+# make() для rabota.by не зовёт send, даже если бы карточка была auto
+mem.clear(); posted.clear(); sent.clear()
+replier.run_apply = lambda *a, **k: {"ok": True, "messages": [{"mine": False, "text": "Вы работаете удалённо?", "id": "m1", "time": "2026-12-14T10:00"}], "buttons": [], "can_write": ""}
+real_make2(dict(T))
+assert not sent and not posted, (sent, posted)  # молчим: ни отправки, ни карточки
+print("ok rabota 14.12")

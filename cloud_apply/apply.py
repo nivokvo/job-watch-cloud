@@ -13,7 +13,7 @@ raise                              поднять в поиске все рез�
 """
 import json, os, re, sys, time
 from patchright.sync_api import sync_playwright
-import replier  # общий предохранитель: текст с MNIST-сетью людям не уходит (правило проекта)
+import replier  # общий предохранитель: запрещённая тема в тексте людям не уходит (правило проекта)
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 PROFILE = os.path.join(DIR, "browser-profile")
@@ -264,16 +264,20 @@ def raise_resumes():
             page.goto(f"{BASE}/applicant/resumes", wait_until="domcontentloaded")
             page.wait_for_timeout(8000)
             raised = 0
-            btns = page.locator('[data-qa="resume-update-button"]')
-            for i in range(btns.count()):
-                b = btns.nth(i)
-                if b.is_visible() and b.is_enabled() and "поднять в поиске" in b.inner_text().lower():
-                    b.click()
-                    page.wait_for_timeout(2500)
-                    raised += 1
+            # 05.12: сайт сменил вёрстку (data-qa="resume-update-button" пропал), подъём молча не работал с октября: ищем по подписи
+            btns = page.get_by_text(re.compile(r"^\s*поднять в поиске\s*$", re.I)).locator("visible=true")
+            while raised < 8 and btns.count():
+                n = btns.count()
+                btns.first.click()
+                page.wait_for_timeout(2500)
+                raised += 1
+                if btns.count() >= n:  # нажатие ничего не изменило: не долбим ту же кнопку
+                    break
             page.reload(wait_until="domcontentloaded")
             page.wait_for_timeout(6000)
             nxt = sorted(set(re.findall(r"Поднять в\s(\d\d:\d\d)", page.inner_text("body"))))
+            if not raised and not nxt:
+                return out(ok=False, reason="raise_not_found")  # ни кнопки, ни времени следующего подъёма: вёрстка снова сменилась
             out(ok=True, raised=raised, next=nxt)
         finally:
             ctx.close()

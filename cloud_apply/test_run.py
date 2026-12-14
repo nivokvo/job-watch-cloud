@@ -95,6 +95,6 @@ run.curl = curl
 assert run.safe("captcha") == "captcha" and run.safe("unknown: {\"html\": \"<div>\"}") == "unknown: см. в боте"
 assert run.score.__name__ == "<lambda>"
 import model
-assert model.pay_byn("от 1 500 BYN") == 1500 and model.pay_byn("2\xa0500 – 3\u202f000 Br") == 2500
-assert abs(model.pay_byn("58000 ₽") - 2000) < 1 and model.pay_byn("1000 $") == 3200 and model.pay_byn("") == 0
+assert model.pay_byn("от 1 111 BYN") == 1111 and model.pay_byn("2\xa0222 – 3\u202f333 Br") == 2222
+assert abs(model.pay_byn("29000 ₽") - 1000) < 1 and abs(model.pay_byn("1111 $") - 3555.2) < 0.01 and model.pay_byn("") == 0
 print("ok")

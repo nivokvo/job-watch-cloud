@@ -79,14 +79,7 @@ def verdict(v, sc, model_today=0, w=None):
     if re.search(r"(?<!без )(?<!нет )выезд|(?<!без )разъезд", sc.get("why") or "", re.I):  # пробный отклик только на удалёнку: 20.11 ушёл на обход точек в Борисове
         return None, "выезды"
     w = w or model.load()
-    p = None
-    try:  # на маке решает LLM-предсказатель по архиву (code/llm_model.py), в облаке и при его сбое логрегрессия
-        import llm_model
-        p = llm_model.p(v, sc) if w else None
-    except ImportError:
-        pass
-    if p is None:
-        p = model.p({**v, "llm": sc}, w) if w else None  # оценка Opus (часы, автоматизация) тоже признак модели
+    p = model.p({**v, "llm": sc}, w) if w else None  # оценка Opus (часы, автоматизация) тоже признак модели. 14.12: LLM-предсказатель убран
     if p is None:
         return None, "нет весов модели"
     # чем выше шанс, тем чаще берём: при шансе в 1.5 раза выше среднего всегда, при среднем в 2 случаях из 3.
@@ -100,10 +93,10 @@ def worth(v, sc, model_today=0, w=None):
 
 
 if __name__ == "__main__":  # самопроверка
-    assert pays("") and pays("1500 BYN") and pays("500 BYN") and pays("40000 RUR")
+    assert pays("") and pays("1111 BYN") and pays("222 BYN") and pays("33333 RUR")
     w = {"base": 0.2, "auc": None, "bias": model.PRIOR_BIAS, "w": dict(model.PRIOR)}
     assert worth({"sal": ""}, {"score": 8}, w=w) == "opus"
-    assert worth({"sal": "400 BYN"}, {"score": 9}, w=w) == "opus"
+    assert worth({"sal": "222 BYN"}, {"score": 9}, w=w) == "opus"
     assert worth({"sal": ""}, {"score": 6}, model_today=3, w=w) == "opus"  # 04.12: шестёрка откликается сама
     assert worth({"sal": ""}, {"score": 5}, model_today=MODEL_PER_DAY, w=w) is None  # пятёрка — только по выбору модели и пока есть слоты
     dev = {"name": "Senior Python разработчик", "exp": "between3And6", "resp": 20}

@@ -24,7 +24,7 @@ RATE = ((r"BYN|BYR|Br|бел", 1), (r"USD|\$", 3.2), (r"EUR|€", 3.5), (r"RUR|R
 
 
 def pay_byn(sal):
-    """Нижняя граница зарплаты в BYN: «от 1 500 Br», «2 500–3 000 руб.», «1000 $». 29.11: re.match не видел «от», \xa0 рвал число, ₽ шёл как BYN."""
+    """Нижняя граница зарплаты в BYN: «от 1 111 Br», «2 222–3 333 руб.», «1111 $». 29.11: re.match не видел «от», \xa0 рвал число, ₽ шёл как BYN."""
     s = re.sub(r"\s+", "", sal or "")  # \s в str ловит и неразрывный, и узкий пробел
     m = re.search(r"\d+", s)
     return float(m.group()) * next((r for p, r in RATE if re.search(p, s, re.I)), 1) if m else 0
