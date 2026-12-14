@@ -188,7 +188,11 @@ def apply(vid, resume, letter, dry=False, manual=False):
             data = resp.value.json()
             label = data.get("response_label") or ""
             reason = str(data.get("error") or "")
-            if (data.get("hhcaptcha") or {}).get("isBot"):  # сайт заподозрил бота: капчу не обходим, отклик делает Глеб
+            if (data.get("hhcaptcha") or {}).get("isBot"):  # 15.12 Глеб: капчу (русские буквы) решаем сами, до 3 попыток
+                data = solve_captcha(page, submit) or data
+                label = data.get("response_label") or ""
+                reason = str(data.get("error") or "")
+            if (data.get("hhcaptcha") or {}).get("isBot"):  # не вышло: пауза и очередь, как раньше
                 reason = "captcha"
             elif data.get("success") != "true" and not reason:  # пустой отказ сервера: часто вакансию уже сняли
                 page_html = ctx.request.get(f"{BASE}/vacancy/{vid}").text()
@@ -199,6 +203,83 @@ def apply(vid, resume, letter, dry=False, manual=False):
             out(ok=False, reason=f"error: {e}"[:300])
         finally:
             ctx.close()
+
+
+CAPTCHA_IMG = ['[data-qa="account-captcha-picture"]', 'img[src*="captcha"]']
+CAPTCHA_INPUT = ['[data-qa="account-captcha-input"]', 'input[name="captchaText"]', 'input[name*="aptcha"]']
+
+
+def first_visible(page, sels):
+    for sel in sels:
+        loc = page.locator(sel)
+        if loc.count() and loc.first.is_visible():
+            return loc.first
+    return None
+
+
+def read_captcha(png):
+    """Буквы с картинки капчи: macOS Vision (code/ocr, исходник ocr.swift; Claude капчу читать отказывается). Пустая строка, если не вышло."""
+    ocr = os.path.join(DIR, "ocr")
+    if not os.path.exists(ocr):  # облако (Linux): распознавать нечем, капча уходит в паузу, как раньше
+        return ""
+    import subprocess
+    try:
+        raw = subprocess.run([ocr, png], capture_output=True, text=True, timeout=30).stdout
+    except Exception as e:
+        print(f"captcha: ocr {e}"[:200], file=sys.stderr)
+        return ""
+    return re.sub(r"[^0-9A-Za-zА-Яа-яЁё]", "", raw)
+
+
+def wait_answer(png):
+    """Капчу читает агент (Claude Code в чате с Глебом): ждём captcha-answer.txt до 5 мин, только если есть флаг captcha-human."""
+    flag, ans = os.path.join(DIR, "captcha-human"), os.path.join(DIR, "captcha-answer.txt")
+    if not os.path.exists(flag):
+        return ""
+    if os.path.exists(ans):
+        os.remove(ans)
+    open(os.path.join(DIR, "captcha-wait"), "w").write(png)
+    deadline = time.time() + 300
+    while time.time() < deadline:
+        if os.path.exists(ans):
+            t = open(ans).read().strip()
+            os.remove(ans)
+            os.remove(os.path.join(DIR, "captcha-wait"))
+            return t
+        time.sleep(1)
+    os.remove(os.path.join(DIR, "captcha-wait"))
+    return ""
+
+
+def solve_captcha(page, submit, tries=3):
+    """Ответ сервера после верно введённой капчи или None. Нет картинки: снимок страницы в captcha-probe.* для разбора."""
+    png = os.path.join(DIR, "captcha.png")
+    for _ in range(tries):
+        page.wait_for_timeout(2000)
+        img, box = first_visible(page, CAPTCHA_IMG), first_visible(page, CAPTCHA_INPUT)
+        if not img or not box:
+            page.screenshot(path=os.path.join(DIR, "captcha-probe.png"), full_page=True)
+            open(os.path.join(DIR, "captcha-probe.html"), "w").write(page.content())
+            return None
+        img.screenshot(path=png)
+        open(os.path.join(DIR, "captcha-probe.html"), "w").write(page.content())
+        text = read_captcha(png) or wait_answer(png)
+        if not text:
+            return None
+        box.fill(text)
+        ok_btn = page.locator('[data-qa="modal-footer"] button:visible').last  # своя кнопка у окна капчи
+        try:
+            with page.expect_response(lambda r: "/applicant/vacancy_response/popup" in r.url
+                                      and r.request.method == "POST", timeout=20000) as resp:
+                ok_btn.click()
+        except Exception:  # окно капчи закрылось без отправки: жмём «Откликнуться» ещё раз
+            with page.expect_response(lambda r: "/applicant/vacancy_response/popup" in r.url
+                                      and r.request.method == "POST", timeout=20000) as resp:
+                submit.first.click()
+        data = resp.value.json()
+        if not (data.get("hhcaptcha") or {}).get("isBot"):
+            return data
+    return None
 
 
 def responses():
