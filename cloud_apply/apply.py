@@ -59,7 +59,8 @@ def _launch(pw, visible):
 
 def logged_in(ctx):
     r = ctx.request.get(f"{BASE}/applicant/resumes", max_redirects=5)
-    return r.ok and "account/login" not in r.url and "Мои резюме" in r.text()
+    t = r.text()  # 18.12: у нового аккаунта без резюме нет «Мои резюме», поэтому смотрим на просьбу войти
+    return r.ok and "account/login" not in r.url and ("Мои резюме" in t or "войдите в профиль" not in t)
 
 
 def out(**kw):

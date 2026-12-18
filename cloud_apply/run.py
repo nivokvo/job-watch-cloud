@@ -8,14 +8,15 @@
 """
 # Репозиторий публичный (с 29.10, ради бесплатных минут Actions): логи видят все, поэтому печатаем только id и цифры
 import json, os, re, subprocess, sys, tempfile, time
+import random
 import pick, replier
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(DIR)
-CLOUD_PER_DAY = 7  # с 12.10: мак днём часто закрыт (пары), облако должно успевать за будним потоком
-GAP = 180  # секунд между откликами подряд
+CLOUD_PER_DAY = 10**6  # 18.12 Глеб: потолка в день нет
+GAP_MIN, GAP_MAX = 180, 480  # 18.12 Глеб: случайно 3-8 минут между откликами
 BUDGET = 35 * 60  # job живёт 45 минут (cloud-apply.yml): позже новых откликов не начинаем, вердикт уходит по ходу
-TOTAL_PER_DAY = 60  # как APPLY_PER_DAY на маке (06.11 Глеб: не ограничивать)
+TOTAL_PER_DAY = 10**6  # как APPLY_PER_DAY на маке (18.12 Глеб: потолка нет)
 DRY = "--dry" in sys.argv or any(a.startswith("--vid=") for a in sys.argv)
 RESUMES = re.search(r"резюме из списка: (.+?)\.\n", open(os.path.join(ROOT, "rubric.md")).read()).group(1).split("; ")
 FORMAT = """
@@ -130,7 +131,7 @@ def main():
             else:
                 # подряд откликаться нельзя: 7 откликов за 2 минуты 23.10 дали капчу. Первый идёт сразу, следующие с паузой
                 if last_apply:
-                    time.sleep(max(0, GAP - (time.time() - last_apply)))
+                    time.sleep(max(0, random.uniform(GAP_MIN, GAP_MAX) - (time.time() - last_apply)))
                 last_apply = time.time()
                 a = apply(v, sc)
                 print("отклик", v["id"], {k: safe(a.get(k)) if k == "reason" else a.get(k) for k in ("ok", "reason", "label", "letter_sent")})
