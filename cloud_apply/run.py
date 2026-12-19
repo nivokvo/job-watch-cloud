@@ -13,10 +13,10 @@ import pick, replier
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(DIR)
-CLOUD_PER_DAY = 10**6  # 18.12 Глеб: потолка в день нет
+CLOUD_PER_DAY = 180  # 19.12: правила rabota.by, не больше 200 откликов за 24 ч
 GAP_MIN, GAP_MAX = 180, 480  # 18.12 Глеб: случайно 3-8 минут между откликами
 BUDGET = 35 * 60  # job живёт 45 минут (cloud-apply.yml): позже новых откликов не начинаем, вердикт уходит по ходу
-TOTAL_PER_DAY = 10**6  # как APPLY_PER_DAY на маке (18.12 Глеб: потолка нет)
+TOTAL_PER_DAY = 180  # как APPLY_PER_DAY на маке: мак и облако вместе
 DRY = "--dry" in sys.argv or any(a.startswith("--vid=") for a in sys.argv)
 RESUMES = re.search(r"резюме из списка: (.+?)\.\n", open(os.path.join(ROOT, "rubric.md")).read()).group(1).split("; ")
 FORMAT = """
