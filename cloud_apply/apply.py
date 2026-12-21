@@ -158,7 +158,45 @@ def choose_resume(page, title):
     return page.locator('[data-qa="resume-title"]').first.inner_text().strip() == title
 
 
-def apply(vid, resume, letter, dry=False, manual=False):
+READ_Q = """() => [...document.querySelectorAll('[data-qa="task-body"]')].map((t, i) => {
+  const ins = [...t.querySelectorAll('input,textarea,select')].filter(e => e.type !== 'hidden');
+  const ch = ins.filter(e => e.type === 'radio' || e.type === 'checkbox');
+  return {n: i + 1, q: ((t.querySelector('[data-qa="task-question"]') || {}).innerText || '').trim(),
+    kind: ch.length ? (ch[0].type === 'radio' ? 'one' : 'many') : ins.length === 1 && ins[0].tagName === 'TEXTAREA' ? 'text' : 'other',
+    name: (ch[0] || ins[0] || {}).name || '',
+    options: ch.map(e => ({value: e.value, label: ((e.closest('label') || {}).innerText || '').trim()}))};
+})"""
+
+
+def fill_questions(page, qs, answers):
+    """22.12: ответы на вопросы работодателя в форме отклика. answers: {"номер": {"text": ...} или {"options": [value]}}. Возвращает причину отказа или ''."""
+    for q in qs:
+        a = answers.get(str(q["n"])) or {}
+        body = page.locator('[data-qa="task-body"]').nth(q["n"] - 1)
+        picks, text = a.get("options") or [], (a.get("text") or "").strip()
+        if q["kind"] == "text":
+            if not text:
+                return "question_not_filled"
+        elif q["kind"] in ("one", "many"):
+            known = {o["value"] for o in q["options"]}
+            if not picks or not set(picks) <= known or (q["kind"] == "one" and len(picks) != 1) or ("open" in picks and not text):
+                return "question_not_filled"
+            for x in picks:
+                box = body.locator(f'input[value="{x}"]')
+                box.check(force=True)
+                if not box.is_checked():
+                    return "question_not_filled"
+        else:
+            return "question_unknown_kind"
+        if q["kind"] == "text" or "open" in picks:
+            area = body.locator("textarea").first
+            area.fill(text)
+            if area.input_value().strip() != text:
+                return "question_not_filled"
+    return ""
+
+
+def apply(vid, resume, letter, dry=False, manual=False, answers=None):
     if replier.stop_text(letter or "", f"письмо {vid}"):
         return out(ok=False, reason="letter_has_mnist")
     with sync_playwright() as pw:
@@ -168,7 +206,16 @@ def apply(vid, resume, letter, dry=False, manual=False):
             if not logged_in(ctx):
                 return out(ok=False, reason="not_logged_in")
             state = open_popup(page, vid)
-            if state != "popup":
+            qs = []
+            if state == "questions":
+                page.wait_for_timeout(1000)
+                qs = page.evaluate(READ_Q)
+                if not qs or answers is None:  # без ответов отдаём сами вопросы: ответы готовит questions.py
+                    intro = page.locator('[data-qa="test-description"]')
+                    return out(ok=False, reason="questions", questions=qs, intro=intro.first.inner_text()[:1500] if intro.count() else "")
+                if [q["q"] for q in qs] != answers.get("q"):  # работодатель поменял вопросы, пока писались ответы
+                    return out(ok=False, reason="questions_changed")
+            elif state != "popup":
                 return out(ok=False, reason=state)
             if page.locator('[data-qa="hidden-resume-warning"]').is_visible():
                 return out(ok=False, reason="resume_hidden_for_employer")
@@ -196,7 +243,13 @@ def apply(vid, resume, letter, dry=False, manual=False):
             submit = page.locator('[data-qa="vacancy-response-submit-popup"]')
             if not submit.count():
                 return out(ok=False, reason="no_submit")
+            if qs:
+                bad = fill_questions(page, qs, answers)
+                if bad:
+                    return out(ok=False, reason=bad)
             if dry:
+                if qs:
+                    page.screenshot(path=os.path.join(DIR, "questions-dry.png"), full_page=True)
                 return out(ok=True, reason="dry_run", letter_chars=len(box.first.input_value()))
             if manual:
                 # капча: всё заполнено, «Откликнуться» и капчу жмёт Глеб сам в открытом окне. Ждём до 15 минут
@@ -213,6 +266,22 @@ def apply(vid, resume, letter, dry=False, manual=False):
                         if "Вы откликнулись" in page.inner_text("body"):
                             return out(ok=True, reason="", label="manual", letter_sent=True)
                 return out(ok=False, reason="manual_timeout")
+            if qs:  # страница с вопросами: форма может уйти и переходом, поэтому итог проверяем по самой вакансии
+                with page.expect_response(lambda r: "/applicant/vacancy_response" in r.url
+                                          and r.request.method == "POST", timeout=20000) as resp:
+                    submit.first.click()
+                try:
+                    data = resp.value.json()
+                except Exception:
+                    data = {}
+                if not (data.get("hhcaptcha") or {}).get("isBot"):
+                    page.wait_for_timeout(3000)
+                    page.goto(f"{BASE}/vacancy/{vid}", wait_until="domcontentloaded")
+                    page.wait_for_timeout(1500)
+                    sent = "Вы откликнулись" in page.inner_text("body")
+                    return out(ok=sent, reason="" if sent else "questions_unconfirmed: " + str(data.get("error") or resp.value.status)[:100],
+                               label="questions", letter_sent=sent)
+                return out(ok=False, reason="captcha")
             with page.expect_response(lambda r: "/applicant/vacancy_response/popup" in r.url
                                       and r.request.method == "POST", timeout=20000) as resp:
                 submit.first.click()
@@ -576,8 +645,10 @@ if __name__ == "__main__":
         login()
     elif cmd == ["check"]:
         check()
-    elif cmd == ["apply"] and len(sys.argv) in (5, 6):
-        apply(sys.argv[2], sys.argv[3], open(sys.argv[4]).read(), dry=sys.argv[5:] == ["--dry"], manual=sys.argv[5:] == ["--manual"])
+    elif cmd == ["apply"] and len(sys.argv) >= 5:
+        rest = sys.argv[5:]
+        ans = next((json.load(open(x[10:])) for x in rest if x.startswith("--answers=")), None)
+        apply(sys.argv[2], sys.argv[3], open(sys.argv[4]).read(), dry="--dry" in rest, manual="--manual" in rest, answers=ans)
     elif cmd == ["responses"]:
         responses()
     elif cmd == ["chat"] and len(sys.argv) == 3:
