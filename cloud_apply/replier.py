@@ -524,12 +524,27 @@ def make(t, edit=None, prev=None, fact=False):
     text = context(t, msgs, buttons, can)
     card = draft({k: t[k] for k in ("chat", "vacancy", "name", "company")}, text,
                  last_employer(msgs), last_text(msgs), buttons, can, edit, prev, auto_ok=NO_DESC not in text,
-                 invited=t.get("state") not in (None, "RESPONSE", "DISCARD"), fact=fact)
+                 invited=t.get("state") not in (None, "RESPONSE", "DISCARD"), fact=fact, form=google_form(t, msgs))
     if card["auto"]:
         send(card)
 
 
-def draft(t, text, basis, q, buttons=(), can="", edit=None, prev=None, auto_ok=True, invited=False, fact=False, dry=False):
+def google_form(t, msgs):
+    """22.12: ссылка на Google Forms в последнем сообщении работодателя: мак готовит заполненную форму. В облаке модуля нет, карточка обычная."""
+    m = next((m for m in reversed(msgs) if not m["mine"] and m["text"].strip()), None)
+    if CLOUD or not m:
+        return None
+    try:
+        sys.path.append(os.path.expanduser("~/job-hunt/code"))
+        import gforms
+        u = gforms.URL.search(m["text"])
+        return u and gforms.card(t, u.group(0))
+    except Exception as e:  # форма это удобство: карточка с приглашением важнее
+        log("анкета Google не заполнилась", t["chat"], type(e).__name__, str(e)[:120])
+        return None
+
+
+def draft(t, text, basis, q, buttons=(), can="", edit=None, prev=None, auto_ok=True, invited=False, fact=False, dry=False, form=None):
     """Общая часть для rabota.by и Telegram: память, Opus, предохранители, проверяющий, карточка в бот.
     fact=True: edit это ответ Глеба на вопрос бота (need), после него можно отправлять самому. dry: ничего не трогать (экзамен)."""
     mem = api("/chat/mem")
@@ -577,6 +592,10 @@ def draft(t, text, basis, q, buttons=(), can="", edit=None, prev=None, auto_ok=T
             **{k: d.get(k) or "" for k in ("kind", "summary", "reply", "button", "solution", "manual", "meeting", "need")},
             "attention": d.get("attention") or [], "quotes": d.get("quotes") or [], "auto": not why, "why_card": why, "handoff": handoff, "revised": bool(edit and not fact), "fact": fact, "q": q,
             "first_why": (prev or {}).get("first_why") or why}  # причина первой карточки: лог отправок считает ложные срабатывания проверки
+    if form:  # ответ в чат («анкету заполнил») правда только после отправки формы: сам бот его не шлёт
+        card.update(form, auto=False, why_card=card["why_card"] or "анкета: отправляет Глеб")
+        if card["kind"] == "skip":
+            card["kind"] = "form"
     if dry:
         return card
     if is_rabota(chat) and not RABOTA_AUTO:  # 14.12: сам не отправляю никогда; карточка (с черновиком, чтобы Глеб скопировал) только по списку
