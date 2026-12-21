@@ -57,10 +57,40 @@ def _launch(pw, visible):
                                                  args=["--lang=ru-RU", "--window-size=1280,900"], proxy=proxy)
 
 
+SESSION = os.path.join(DIR, ".session.json")  # 22.12: копия кук входа на маке (права 600, в git не идёт)
+
+
+def _in(ctx):
+    """True/False = вошли или нет. Заглушка защиты или сбой сервера это не «вышли»: пробуем ещё, потом исключение."""
+    for i in range(3):
+        r = ctx.request.get(f"{BASE}/applicant/resumes", max_redirects=5)
+        t = r.text()  # 18.12: у нового аккаунта без резюме нет «Мои резюме», поэтому смотрим на просьбу войти
+        if "account/login" in r.url or "войдите в профиль" in t:
+            return False
+        if r.ok:
+            return True
+        time.sleep(3 * (i + 1))
+    raise RuntimeError(f"rabota.by не ответил: HTTP {r.status}")
+
+
 def logged_in(ctx):
-    r = ctx.request.get(f"{BASE}/applicant/resumes", max_redirects=5)
-    t = r.text()  # 18.12: у нового аккаунта без резюме нет «Мои резюме», поэтому смотрим на просьбу войти
-    return r.ok and "account/login" not in r.url and ("Мои резюме" in t or "войдите в профиль" not in t)
+    """Вход жив? На маке: жив — обновляем копию кук; нет — один раз возвращаем вход из копии."""
+    ok = _in(ctx)
+    if os.environ.get("RABOTA_STATE_FILE"):  # облако живёт на своей выгрузке
+        return ok
+    try:
+        if not ok and os.path.exists(SESSION):
+            ctx.add_cookies(json.load(open(SESSION))["cookies"])
+            ok = _in(ctx)
+            print("вход: копия кук", "помогла" if ok else "не помогла, сессию погасил сайт", file=sys.stderr)
+        if ok and (not os.path.exists(SESSION) or time.time() - os.path.getmtime(SESSION) > 6 * 3600):
+            tmp = SESSION + ".tmp"
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                json.dump(ctx.storage_state(), f)
+            os.replace(tmp, SESSION)
+    except (OSError, ValueError, KeyError) as e:  # копия не должна ронять отклик
+        print("вход: копия кук", type(e).__name__, file=sys.stderr)
+    return ok
 
 
 def out(**kw):

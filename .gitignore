@@ -3,3 +3,4 @@ graphify-out/
 .DS_Store
 __pycache__/
 browser-profile/
+.session.json*
