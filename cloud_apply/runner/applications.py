@@ -1,0 +1,255 @@
+"""Локальный цикл для первичных откликов. Чат, рассылка, старые очереди и облако не запускаются."""
+
+import datetime as dt
+import fcntl
+import json
+import os
+import random
+import time
+from pathlib import Path
+
+import candidate
+
+ROOT = Path.cwd()
+LIVE = ROOT / "applications.on"
+STATE = ROOT / "applications.json"
+QUEUE = ROOT / "applications_pending.json"
+INTERVAL = 600
+
+
+def read(path, default):
+    return json.loads(path.read_text()) if path.exists() else default
+
+
+def save(path, data):
+    tmp = path.with_suffix(".tmp.json")
+    tmp.write_text(json.dumps(data, ensure_ascii=False))
+    os.replace(tmp, path)
+
+
+def live():
+    return LIVE.is_file() and LIVE.read_text().strip() == "applications-only"
+
+
+def eligible(v, now):
+    if (
+        v.get("test")
+        or v.get("audit")
+        or v.get("antifraud")
+        or not v.get("company")
+        or not str(v["id"]).isdecimal()
+        or not 80 <= len(v.get("desc") or "") < 12000
+    ):
+        return False
+    try:
+        posted = dt.datetime.fromisoformat(v["pub"]).timestamp()
+    except (ValueError, KeyError, TypeError):
+        return False
+    verified = v.get("verified_active", 0)
+    return (
+        -3600 <= now - posted
+        and (now - posted < 72 * 3600 or 0 <= now - verified < 86400)
+        and 0 <= now - v["found_at"] < 86400
+    )
+
+
+def key(v):
+    return [candidate.norm(v[k]) for k in ("company", "name")]
+
+
+def prior(w):
+    rows = [json.loads(line) for line in Path(w.APPLIED).read_text().split("\n") if line.strip()]
+    topics = read(Path(w.NEGOTIATIONS), {}).values()
+    ids = {str(r["id"]) for r in rows} | {str(t.get("vacancy")) for t in topics}
+    names = [key(v) for v in list(topics) + rows if v.get("company") and v.get("name")]
+    return ids, names, {r.get("letter") for r in rows if r.get("letter")}
+
+
+def prepare(w, queue, state, now):
+    ids, names, letters = prior(w)
+    excluded = w.rejected()
+    batch = []
+    for v in queue:
+        if (
+            eligible(v, now)
+            and str(v["id"]) not in ids
+            and key(v) not in names
+            and str(v["id"]) not in state["attempts"]
+            and v["company"] not in excluded
+            and not w.pick.bans_ai(v["desc"])
+        ):
+            batch.append(v)
+            ids.add(str(v["id"]))
+            names.append(key(v))
+    batch.sort(key=lambda v: (not w.is_by(v), -v["found_at"]))
+    group = batch[:5]
+    scores = candidate.evaluate(group)
+    chosen = None
+    hold = []
+    for v, d in sorted(zip(group, scores), key=lambda pair: -pair[1]["score"]):
+        w.log(candidate.ROUTE, v["id"], d["score"], d["reason"])
+        if (
+            d["reason"] != "draft"
+            or d["letter"] in letters
+            or not w.pick.verdict(v, d)[0]
+            or not candidate.valid_letter(d["letter"], v)
+            or d["resume"] not in candidate.RESUMES
+        ):
+            continue
+        if chosen is None:
+            chosen = (v, d)
+        else:
+            hold.append(v)
+    return chosen, hold + batch[5:]
+
+
+def notice(w, state, reason, body):
+    now = time.time()
+    if now - state.get("alerts", {}).get(reason, 0) < (
+        86400 if reason.startswith("sent-") else 43200
+    ):
+        return
+    if w.core.tg(body, quiet=True):
+        state.setdefault("alerts", {})[reason] = now
+        save(STATE, state)
+
+
+def next_allowed(w, state):
+    last = max(state["attempts"].values(), default=0)
+    if not last:
+        return 0
+    if state.get("gap_from") != last:
+        state["gap_from"] = last
+        state["next_apply"] = last + random.uniform(w.GAP_MIN, w.GAP_MAX)
+        save(STATE, state)
+    return state["next_apply"]
+
+
+def submit(w, state, v, d):
+    vid = str(v["id"])
+    if (
+        not live()
+        or state.get("paused")
+        or d.get("reason") != "draft"
+        or d.get("model") != candidate.ROUTE
+        or vid in state["attempts"]
+        or not eligible(v, time.time())
+        or time.time() < next_allowed(w, state)
+        or not candidate.valid_letter(d["letter"], v)
+        or d["resume"] not in candidate.RESUMES
+    ):
+        return
+    ids, names, letters = prior(w)
+    if vid in ids or key(v) in names or d["letter"] in letters:
+        return
+    path = ROOT / f"letter-{vid}.txt"
+    path.write_text(d["letter"])
+    # Записываем попытку до внешнего действия. Не повторяем отправку при неопределённом исходе.
+    state["attempts"][vid] = time.time()
+    state["paused"] = "unconfirmed"
+    next_allowed(w, state)
+    result = w.run_apply(v, d, str(path))
+    ok = (
+        result.get("ok") is True
+        and result.get("letter_sent") is True
+        and str(result.get("label", "")).endswith("with-letter")
+    )
+    reason = str(result.get("reason") or "") if not ok else ""
+    if reason not in (
+        "http_403",
+        "already",
+        "archived",
+        "no_button",
+        "questions",
+        "resume_not_found",
+        "no_letter_field",
+        "captcha",
+        "not_logged_in",
+        "resume_hidden_for_employer",
+        "busy",
+        "policy",
+        "letter_not_filled",
+    ):
+        reason = "" if ok else "unconfirmed"
+    now = dt.datetime.now()
+    row = {
+        "id": v["id"],
+        "name": v["name"],
+        "company": v["company"],
+        "day": now.date().isoformat(),
+        "at": now.isoformat(timespec="seconds"),
+        "resume": d["resume"],
+        "letter": d["letter"],
+        "score": d["score"],
+        "by": candidate.ROUTE,
+        "ok": ok,
+        "reason": reason,
+        "label": result.get("label", ""),
+        "letter_sent": ok,
+    }
+    with open(w.APPLIED, "a") as out:
+        out.write(json.dumps(row, ensure_ascii=False) + "\n")
+    w.log("автоотклик", vid, {k: row[k] for k in ("ok", "reason", "label", "letter_sent")})
+    state["paused"] = (
+        reason
+        if reason
+        in (
+            "http_403",
+            "captcha",
+            "not_logged_in",
+            "unconfirmed",
+            "policy",
+            "letter_not_filled",
+            "resume_not_found",
+            "resume_hidden_for_employer",
+        )
+        else ""
+    )
+    if ok:
+        state["last_success"] = vid
+        state["sent"] = state.get("sent", 0) + 1
+    save(STATE, state)
+    if state["paused"]:
+        notice(
+            w, state, "pause", "Автоотклики на паузе. Нужна проверка входа или результата отправки."
+        )
+    elif ok:
+        notice(
+            w,
+            state,
+            "sent-" + str(now.date()),
+            "Первый подтверждённый отклик за сегодня · " + w.vac_line(v),
+        )
+
+
+def tick(w, state):
+    now = time.time()
+    if state.get("paused") or not live() or not w.AUTO_APPLY:
+        return
+    recent = [at for at in state["attempts"].values() if now - at < 86400]
+    if len(recent) >= w.APPLY_PER_DAY or (recent and now - max(recent) < w.GAP_MIN):
+        return
+    if now - state.get("collected", 0) >= INTERVAL:
+        fresh, count = w.collect()
+        state["collected"] = time.time()
+        save(STATE, state)
+        w.log("поиск", fresh, "новых, в очередь", count)
+    queue = read(QUEUE, [])
+    if not queue:
+        return
+    choice, left = prepare(w, queue, state, time.time())
+    if choice:
+        submit(w, state, *choice)
+    save(QUEUE, left)
+
+
+def service(w):
+    os.umask(0o077)
+    w.PENDING = str(QUEUE)
+    with open(ROOT / "applications.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        w.log("режим первичных откликов, без чатов", "активен" if live() else "выключен")
+        if live():
+            import vacancy_flow
+
+            vacancy_flow.run(w)

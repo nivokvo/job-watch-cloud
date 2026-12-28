@@ -1,0 +1,35 @@
+"""Private state. Never include a service response, credentials or job details in CI logs."""
+import json, os, urllib.request, time
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+
+class Store:
+    def __init__(self, config):
+        self.base = config["url"]
+        self.access = "Bearer " + config["token"]
+        self.cipher = AESGCM(bytes.fromhex(config["key"]))
+
+    def request(self, name, data=None, method=None):
+        for i in range(3):
+            try:
+                req = urllib.request.Request(self.base + "/" + name, data=data, method=method,
+                    headers={"User-Agent":"JobWatch-queue/1.0", "Authorization": self.access, "Content-Type":"application/octet-stream"})
+                with urllib.request.urlopen(req,timeout=45) as result:
+                    return result.read()
+            except OSError:
+                if i==2:
+                    raise
+                time.sleep(2**i)
+
+    def put(self, name, data):
+        nonce = os.urandom(12)
+        payload = nonce + self.cipher.encrypt(nonce, data, name.encode())
+        if not json.loads(self.request(name, payload, "PUT")).get("ok"):
+            raise RuntimeError("Storage unavailable")
+
+    def get(self, name):
+        raw = self.request(name)
+        return self.cipher.decrypt(raw[:12], raw[12:], name.encode())
+
+    def control(self, **props):
+        return json.loads(self.request("control", json.dumps(props).encode() if props else None))

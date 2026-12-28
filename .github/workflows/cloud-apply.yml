@@ -33,7 +33,7 @@ jobs:
           npm install -g --silent @earendil-works/pi-coding-agent@1.3.0
       - name: Check or run applications
         env:
-          ROUTINE_KEY: ${{ secrets.ROUTINE_KEY }}
+          ASTRA_STORE: ${{ secrets.ASTRA_STORE }}
           CHECK_ONLY: ${{ inputs.dry }}
           TZ: Europe/Minsk
         run: |

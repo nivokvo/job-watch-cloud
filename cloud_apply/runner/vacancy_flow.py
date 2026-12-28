@@ -1,0 +1,764 @@
+"""Два потока поиска и одна долговечная очередь. Сходство названий не заменяет оценку."""
+
+import html
+import json
+import math
+import re
+import sqlite3
+import subprocess
+import time
+from pathlib import Path
+
+ROOT = Path.cwd()
+SOURCES = {"BY": "area=16", "REMOTE": "work_format=REMOTE"}
+ORDER = (
+    "order_by=publication_time&items_on_page=100&enable_snippets=true&mixing_similar_queries=false"
+)
+FIELDS = [
+    "id",
+    "name",
+    "company",
+    "employer",
+    "area",
+    "sal",
+    "exp",
+    "formats",
+    "hours",
+    "pub",
+    "resp",
+    "req",
+    "resp_text",
+    "test",
+    "antifraud",
+    "contract",
+]
+
+
+def database(path=ROOT / "vacancies.sqlite3"):
+    db = sqlite3.connect(path, timeout=15)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE IF NOT EXISTS jobs(
+        id INTEGER PRIMARY KEY, source TEXT NOT NULL, data TEXT NOT NULL, stage TEXT NOT NULL,
+        first REAL NOT NULL, seen REAL DEFAULT 0, retry REAL DEFAULT 0,
+        p1 REAL,p2 REAL,office REAL,score INTEGER, reviewed REAL, reason TEXT DEFAULT '',
+        checked REAL DEFAULT 0, in_by INTEGER DEFAULT 0, in_remote INTEGER DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS pending_stage ON jobs(stage,retry);
+    CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, value TEXT NOT NULL);
+    """)
+    return db
+
+
+def get(db, k, default=None):
+    row = db.execute("select value from meta where k=?", (k,)).fetchone()
+    return json.loads(row[0]) if row else default
+
+
+def put(db, k, v):
+    db.execute("insert or replace into meta values(?,?)", (k, json.dumps(v)))
+
+
+def ingest(db, rows, source):
+    now = time.time()
+    n = 0
+    for v in rows:
+        if not str(v.get("id", "")).isdecimal() or not v.get("name"):
+            continue
+        data = {k: v[k] for k in FIELDS if k in v}
+        data["id"] = int(v["id"])
+        if source == "pending" and v.get("desc"):
+            data["req"] = v["desc"][:300]
+        fresh = source in SOURCES
+        payload = json.dumps(data, ensure_ascii=False)
+        row = db.execute(
+            "insert or ignore into jobs(id,source,data,stage,first,seen,in_by,in_remote) values(?,?,?,'gemini',?,?,?,?)",
+            (
+                data["id"],
+                source,
+                payload,
+                now,
+                now if fresh else 0,
+                int(source == "BY"),
+                int(source == "REMOTE"),
+            ),
+        )
+        n += row.rowcount
+        if not row.rowcount and fresh:
+            # При повторной публикации даём новой версии пройти фильтры заново.
+            old = db.execute(
+                "select data,stage,seen from jobs where id=?", (data["id"],)
+            ).fetchone()
+            prev = json.loads(old["data"])
+            changed = (data.get("pub") or "") > (prev.get("pub") or "") or data["name"] != prev[
+                "name"
+            ]
+            if changed and old["stage"] not in ("attempted", "sent", "duplicate"):
+                db.execute(
+                    "update jobs set stage='gemini',retry=0,p1=NULL,p2=NULL,office=NULL,score=NULL,reason='',checked=0 where id=?",
+                    (data["id"],),
+                )
+            db.execute(
+                """update jobs set seen=?,in_by=max(in_by,?),in_remote=max(in_remote,?),
+                       data=case when stage='gemini' then ? else data end where id=?""",
+                (now, int(source == "BY"), int(source == "REMOTE"), payload, data["id"]),
+            )
+    return n
+
+
+def seed(db, root=ROOT):
+    if get(db, "seeded"):
+        return
+    attempts = {
+        int(r["id"])
+        for r in map(json.loads, (root / "applied.jsonl").open())
+        if str(r.get("id")).isdecimal()
+    }
+    attempts.update(
+        int(t["vacancy"])
+        for t in json.loads((root / "negotiations.json").read_text()).values()
+        if str(t.get("vacancy")).isdecimal()
+    )
+    counts = {}
+    with db:
+        for name, src in (
+            ("pending.json", "pending"),
+            ("applications_pending.json", "restart"),
+            ("deep_queue.json", "deep"),
+            ("../work/2026-12-21-decide/stream.json", "sample"),
+            ("found.jsonl", "found"),
+        ):
+            path = root / name
+            if not path.exists():
+                continue
+            rows = (
+                json.loads(path.read_text())
+                if path.suffix == ".json"
+                else reversed(list(map(json.loads, path.open())))
+            )
+            counts[src] = ingest(
+                db,
+                (v for v in rows if str(v.get("id")).isdecimal() and int(v["id"]) not in attempts),
+                src,
+            )
+        put(db, "seeded", counts)
+    return counts
+
+
+def gate(db, decide, threshold, limit=100, source=None):
+    sql = "select id,data from jobs where stage='gemini' and retry<=?"
+    args = [time.time()]
+    if source:
+        sql += " and source=?"
+        args.append(source)
+    rows = db.execute(
+        sql + " order by seen>0 desc,source='pending' desc,first limit ?", [*args, limit]
+    ).fetchall()
+    if not rows:
+        return 0
+    values = [json.loads(r["data"]) for r in rows]
+    results = decide(values)
+    good = 0
+    with db:
+        for v, row in zip(values, rows):
+            latest = db.execute("select data,stage from jobs where id=?", (v["id"],)).fetchone()
+            if latest["stage"] != "gemini" or latest["data"] != row["data"]:
+                continue
+            p = results.get(v["id"])
+            if type(p) not in (int, float) or not math.isfinite(p) or not 0 <= p <= 1:
+                db.execute("update jobs set retry=? where id=?", (time.time() + 180, v["id"]))
+                continue
+            db.execute(
+                "update jobs set p1=?,stage=?,retry=0 where id=?",
+                (p, "details" if p >= threshold else "gemini_no", v["id"]),
+            )
+            good += 1
+    return good
+
+
+def stats(db):
+    return [
+        tuple(r)
+        for r in db.execute("""select source,count(*),count(p1),sum(stage='details'),
+            count(p2),count(score),sum(stage='sent') from jobs group by source""")
+    ]
+
+
+def public(path):
+    r = subprocess.run(
+        [
+            "curl",
+            "-sS",
+            "-m",
+            "25",
+            "--max-filesize",
+            "14000000",
+            "-H",
+            "Accept-Language: ru",
+            "-w",
+            "\n%{http_code}",
+            "https://rabota.by/" + path,
+        ],
+        capture_output=True,
+        timeout=32,
+        check=False,
+    )
+    body, _, status = r.stdout.rpartition(b"\n")
+    if status in (b"404", b"410") and path.startswith("vacancy/"):
+        return None
+    if r.returncode:
+        raise RuntimeError("transfer failed")
+    if status in (b"401", b"403") and path.startswith("vacancy/"):
+        raise PermissionError("vacancy not public")
+    if status in (b"301", b"302", b"307", b"308") and path.startswith("vacancy/"):
+        raise ValueError("unverified redirect")
+    if status != b"200":
+        raise RuntimeError("site " + str(status[:3]))
+    m = re.search(
+        r'id="HH-Lux-InitialState"[^>]*>(.*?)</template>', body.decode("utf8", "replace"), re.DOTALL
+    )
+    if not m:
+        raise RuntimeError("site missing data")
+    return json.loads(html.unescape(m[1]), strict=False)
+
+
+def search(src, page):
+    import core
+
+    result = public("search/vacancy?" + SOURCES[src] + "&" + ORDER + "&page=" + str(page))[
+        "vacancySearchResult"
+    ]
+    if int(result["criteria"]["page"]) != page:
+        raise ValueError("unexpected page")
+    nxt = result["paging"].get("next", {})
+    rows = [core.norm(v) for v in result["vacancies"]]
+    return (
+        rows,
+        int(result["totalResults"]),
+        nxt.get("page") == page + 1 and not nxt.get("disabled", False),
+    )
+
+
+def scan(db, src, fetch=search, delay=time.sleep):
+    # Первый экран читаем заново. При всплеске идём до перекрытия с предыдущим экраном.
+    old = set(get(db, "head" + src, []))
+    page = added = 0
+    previous = None
+    history = get(db, "history" + src, 1)
+    while True:
+        rows, total, more = fetch(src, page)
+        ids = [int(v["id"]) for v in rows]
+        if not ids and total:
+            raise ValueError("empty page")
+        if page == 0:
+            head = ids
+        with db:
+            added += ingest(db, rows, src)
+        page += 1
+        if not old or len(old.intersection(ids)) >= min(15, len(old)) or not more:
+            break
+        if page > 1 and previous == ids:
+            raise ValueError("pagination stalled")
+        previous = ids
+        delay(1.5)
+    with db:
+        put(db, "head" + src, head)
+        put(db, "total" + src, total)
+        put(db, "last" + src, time.time())
+        put(db, "depth" + src, page)
+    # Отдельный проход по уже открытым вакансиям. Только штатные ссылки «дальше».
+    if history is None and time.time() - get(db, "end" + src, time.time()) > 86400:
+        history = 1
+    if history is not None:
+        history = max(history, page)
+        if not more and page >= history:
+            with db:
+                put(db, "history" + src, None)
+                put(db, "end" + src, time.time())
+        else:
+            delay(1.5)
+            rows, total, more = fetch(src, history)
+            with db:
+                added += ingest(db, rows, src)
+                put(db, "history" + src, history + 1 if more else None)
+                if not more:
+                    put(db, "end" + src, time.time())
+    return added, page, total
+
+
+def refresh(v):
+    raw = public("vacancy/" + str(int(v["id"])))
+    if raw is None:
+        return "closed", v
+    job = raw["vacancyView"]["vacancyFull"]["vacancy"]
+    if str(job["vacancyId"]) != str(v["id"]):
+        return "changed", v
+    status = job["status"]
+    if status.get("archived") or status.get("disabled") or job.get("closedForApplicants"):
+        return "closed", v
+    if status.get("archived") is not False or status.get("approved") is False:
+        return "manual", v
+    area = job["area"]
+    formats = job.get("workFormats") or []
+    if area.get("countryIsoCode") != "BY" and "REMOTE" not in formats:
+        return "outside", v
+    company = job.get("company") or {}
+    desc = " ".join(html.unescape(re.sub("<[^>]+>", " ", job.get("description") or "")).split())
+    if not desc:
+        raise ValueError("missing description")
+    pub = job.get("publicationTimeIso") or v.get("pub")
+    name = job.get("name") or ""
+    if not name or not pub:
+        return "manual", v
+    now = time.time()
+    current = dict(
+        v,
+        name=name,
+        company=company.get("visibleName") or company.get("name") or v.get("company"),
+        employer=str(company.get("id", "")),
+        area=area.get("name"),
+        country=area.get("countryIsoCode"),
+        formats=formats,
+        exp=job.get("workExperience"),
+        pub=pub,
+        desc=desc,
+        hours=job.get("workingHours") or [],
+        found_at=now,
+        verified_active=now,
+        test=bool(v.get("test") or job.get("userTestPresent")),
+        url=f"https://rabota.by/vacancy/{int(v['id'])}",
+        antifraud=bool(v.get("antifraud") or "HH_ANTIFRAUD" in str(job.get("vacancyProperties"))),
+    )
+    if current["antifraud"] or current["test"] or company.get("employerOnAdditionalCheck"):
+        return "manual", current
+    return "full", current
+
+
+def move(db, vid, stage, reason="", **values):
+    if not set(values) <= {"p1", "p2", "office", "score", "reviewed", "data", "checked", "retry"}:
+        raise ValueError("unexpected column")
+    values.setdefault("retry", 0)
+    fields = ",".join(k + "=?" for k in values)
+    db.execute(
+        f"update jobs set stage=?,reason=?,{fields} where id=?",
+        (stage, reason, *values.values(), vid),
+    )
+
+
+def details(db, w, limit=12, delay=time.sleep, reader=refresh):
+    # Свежие и пропущенные идут параллельно. У старых есть своя доля в каждом пакете.
+    now = time.time()
+    import applications
+
+    ids, _names, _letters = applications.prior(w)
+    rejected = w.rejected()
+    q = "select id,data from jobs where stage='details' and retry<=? and "
+    # Сначала самые сильные оценки из каждой группы, независимо от файла и даты.
+    # В каждой группе одно место для самой давней записи, чтобы очередь двигалась.
+    def ranked(where):
+        top = db.execute(q + where + " order by p1 desc,first,id limit ?", (now,limit)).fetchall()
+        if len(top) > 2:
+            oldest = db.execute(q + where + " order by first,id limit 1", (now,)).fetchone()
+            if oldest and oldest["id"] not in {r["id"] for r in top[:2]}:
+                top = top[:2] + [oldest] + [r for r in top[2:] if r["id"] != oldest["id"]]
+        return top
+
+    recent, backlog = ranked("seen>0"), ranked("seen=0")
+    rows = []
+    for i in range(max(len(recent),len(backlog))):
+        for group in (recent,backlog):
+            if i < len(group) and len(rows)<limit:
+                rows.append(group[i])
+    denials = 0
+    for i, r in enumerate(rows):
+        v = json.loads(r["data"])
+        if str(r["id"]) in ids:
+            with db:
+                move(db, r["id"], "duplicate")
+            continue
+        if i:
+            delay(2.5)
+        try:
+            stage, v = reader(v)
+            denials = 0
+        except PermissionError:
+            with db:
+                move(db, r["id"], "restricted", "not_public", checked=time.time())
+            denials += 1
+            if denials >= 2:
+                raise RuntimeError("site access denied") from None
+            continue
+        except (ValueError, TypeError, KeyError):
+            with db:
+                move(db, r["id"], "details", "parse", retry=time.time() + 1800)
+            continue
+        if db.execute("select stage from jobs where id=?", (r["id"],)).fetchone()[0] != "details":
+            continue
+        if stage == "full" and (
+            v["company"] in rejected
+            or re.search(w.SKIP_COMPANY, v["company"] or "", re.IGNORECASE)
+            or re.search(w.core.DISABLED, v["desc"], re.IGNORECASE)
+            or w.pick.bans_ai(v["desc"])
+        ):
+            stage = "manual"
+        with db:
+            move(db, r["id"], stage, data=json.dumps(v, ensure_ascii=False), checked=time.time())
+    return len(rows)
+
+
+def full_gate(db, w):
+    rows = db.execute(
+        "select id,data from jobs where stage='full' and retry<=? order by seen>0 desc,checked limit 20",
+        (time.time(),),
+    ).fetchall()
+    if not rows:
+        return 0
+    results = w.core.dec_gate([json.loads(r["data"]) for r in rows], full=True)
+    with db:
+        for r in rows:
+            if db.execute("select stage from jobs where id=?", (r["id"],)).fetchone()[0] != "full":
+                continue
+            x = results.get(r["id"]) or {}
+            p, o = x.get("fit"), x.get("office")
+            if not all(
+                type(a) in (float, int) and math.isfinite(a) and 0 <= a <= 1 for a in (p, o)
+            ):
+                move(db, r["id"], "full", "incomplete", retry=time.time() + 180)
+                continue
+            stage = "gpt" if p >= w.DEC_S2 and o < w.DEC_OFFICE else "gemini_full_no"
+            move(db, r["id"], stage, p2=p, office=o)
+    return len(rows)
+
+
+def review(db, w, model=None):
+    """Фиксировать решения по всем кандидатам, в том числе по отказам."""
+    import applications as a
+    import candidate
+
+    now = time.time()
+    ids, names, letters = a.prior(w)
+    q = "select id,data,checked from jobs where stage='gpt' and "
+    recent = db.execute(q + "seen>0 order by p2 desc,checked limit 6").fetchall()
+    history = db.execute(
+        q + "seen=0 order by p2 desc,checked limit 6"
+    ).fetchall()
+    take = min(len(recent), max(3, 6 - len(history)))
+    group = []
+    with db:
+        for r in recent[:take] + history[: 6 - take]:
+            v = json.loads(r["data"])
+            if str(v["id"]) in ids or a.key(v) in names:
+                move(db, r["id"], "duplicate")
+            elif now - r["checked"] > 86400:
+                move(db, r["id"], "details", "stale")
+            elif not a.eligible(v, now):
+                move(db, r["id"], "manual", "ineligible")
+            else:
+                group.append(v)
+    if not group:
+        return 0
+    results = candidate.evaluate(group, model) if model else candidate.evaluate(group)
+    with db:
+        for v, d in zip(group, results):
+            stage = "gpt_no"
+            reason = d["reason"]
+            if reason == "draft":
+                if not w.pick.verdict(v, d)[0]:
+                    reason = "age_or_demand"
+                elif d["letter"] in letters:
+                    reason = "identical"
+                elif candidate.valid_letter(d["letter"], v):
+                    stage = "ready"
+                    v["_proposal"] = d
+            db.execute(
+                "update jobs set stage=?,reason=?,score=?,reviewed=?,data=? where id=? and stage='gpt'",
+                (stage, reason, d["score"], now, json.dumps(v, ensure_ascii=False), v["id"]),
+            )
+            w.log(candidate.ROUTE, v["id"], d["score"], stage, reason)
+    return len(group)
+
+
+def send_next(db, w, state, reader=refresh):
+    import applications as a
+    import candidate
+
+    now = time.time()
+    if not a.live() or state.get("paused") or not w.AUTO_APPLY:
+        return
+    recent = [at for at in state["attempts"].values() if now - at < 86400]
+    if len(recent) >= w.APPLY_PER_DAY or now < a.next_allowed(w, state):
+        return
+    r = db.execute(
+        "select id,data,score,checked from jobs where stage='ready' order by score desc,reviewed limit 1"
+    ).fetchone()
+    if not r:
+        return
+    v = json.loads(r["data"])
+    d = v.pop("_proposal")
+    vid = str(v["id"])
+    ids, names, letters = a.prior(w)
+    if vid in ids or vid in state["attempts"] or a.key(v) in names or d["letter"] in letters:
+        with db:
+            move(db, r["id"], "duplicate")
+        return
+    if (
+        not candidate.valid_letter(d["letter"], v)
+        or d.get("model") != candidate.ROUTE
+        or d["score"] != r["score"]
+        or d.get("generator") != candidate.MODEL
+    ):
+        with db:
+            move(db, r["id"], "manual", "policy")
+        return
+    # Ещё раз проверяем закрытие и текст прямо перед отправкой, даже у старой вакансии.
+    try:
+        stage, current = reader(v)
+    except PermissionError:
+        with db:
+            move(db, r["id"], "restricted", "not_public")
+        return
+    except (ValueError, TypeError, KeyError):
+        with db:
+            move(db, r["id"], "manual", "unverified")
+        return
+    if stage != "full" or current["company"] in w.rejected():
+        with db:
+            move(db, r["id"], stage if stage != "full" else "manual")
+        return
+    if now - r["checked"] > 86400 or any(
+        v.get(k) != current.get(k)
+        for k in (
+            "desc",
+            "name",
+            "company",
+            "employer",
+            "formats",
+            "hours",
+            "exp",
+            "pub",
+            "sal",
+            "country",
+            "test",
+        )
+    ):
+        with db:
+            move(
+                db,
+                r["id"],
+                "gemini",
+                "changed",
+                data=json.dumps(current, ensure_ascii=False),
+                score=None,
+                p2=None,
+                p1=None,
+                office=None,
+            )
+        return
+    if not a.eligible(current, time.time()) or not w.pick.verdict(current, d)[0]:
+        with db:
+            move(db, r["id"], "manual", "ineligible")
+        return
+    a.submit(w, state, current, d)
+    if vid in state["attempts"]:
+        with db:
+            move(
+                db,
+                r["id"],
+                "sent" if state.get("last_success") == vid else "attempted",
+                state.get("paused", ""),
+            )
+
+
+def search_tick(db, w):
+    for src in SOURCES:
+        if time.time() - get(db, "last" + src, 0) < 60:
+            continue
+        n, p, total = scan(db, src)
+        w.log(
+            "лента",
+            src,
+            "всего",
+            total,
+            "новых",
+            n,
+            "страниц свежих",
+            p,
+            "архив",
+            get(db, "history" + src),
+        )
+
+
+def filter_tick(db, w):
+    n = gate(db, w.core.dec_gate, w.DEC_S1)
+    m = full_gate(db, w)
+    if n or m:
+        w.log("Decision", n, "по описаниям", m)
+    return n + m
+
+
+def run(w):
+    import contextlib
+    import threading
+
+    import applications as a
+    import candidate
+
+    def worker(tag, work, period):
+        with contextlib.closing(database()) as db:
+            while a.live():
+                start = time.time()
+                wait = period
+                try:
+                    work(db, w)
+                except (
+                    OSError,
+                    sqlite3.Error,
+                    ValueError,
+                    RuntimeError,
+                    TypeError,
+                    LookupError,
+                    AttributeError,
+                    subprocess.SubprocessError,
+                ) as exc:
+                    db.rollback()
+                    # Логи не содержат URL, аргументов команд или данных соискателя.
+                    w.log("ошибка этапа", tag, type(exc).__name__)
+                    wait = max(120, period)
+                    if isinstance(exc, candidate.SubscriptionUnavailable):
+                        wait = 1800
+                    if isinstance(exc, RuntimeError) and str(exc).startswith("site "):
+                        wait = 900
+                time.sleep(max(3, wait - (time.time() - start)))
+
+    with contextlib.closing(database()) as db:
+        seed(db)
+        w.log("потоки BY и REMOTE, Gemini Decision 2, Pi ChatGPT Astra, без чатов")
+        for task, period in [
+            (search_tick, 75),
+            (filter_tick, 12),
+            (details, 45),
+            (review, 25),
+            (catalog_tick, 90),
+        ]:
+            threading.Thread(target=worker, args=(task.__name__, task, period), daemon=True).start()
+        while a.live():
+            state = a.read(a.STATE, {"attempts": {}})
+            try:
+                send_next(db, w, state)
+            except (
+                OSError,
+                sqlite3.Error,
+                ValueError,
+                RuntimeError,
+                TypeError,
+                LookupError,
+                AttributeError,
+                subprocess.SubprocessError,
+            ) as exc:
+                db.rollback()
+                w.log("ошибка этапа отправки", type(exc).__name__)
+                time.sleep(120)
+            time.sleep(15)
+
+
+# Карточки старше общей выдачи просматриваем по штатному каталогу специализаций сайта.
+# Счётчики категорий меняются, поэтому сверяем их с фактически полученными id.
+def partitions(groups, key="professional_role", target=1300):
+    from urllib.parse import urlencode
+
+    entries = [
+        (str(k), v["count"], v.get("title", "")) for k, v in groups.items() if v["count"] > 0
+    ]
+    entries.sort(
+        key=lambda x: (
+            not re.search(
+                "аналитик|разработчик|тестиров|данных|интеллект|программист|инженер",
+                x[2],
+                re.IGNORECASE,
+            ),
+            -x[1],
+        )
+    )
+    batch = []
+    size = 0
+    for value, n, _ in entries:
+        if batch and (size + n > target or len(batch) >= 8):
+            yield urlencode(batch)
+            batch = []
+            size = 0
+        batch.append((key, value))
+        size += n
+    if batch:
+        yield urlencode(batch)
+
+
+def catalog(db, src, load=public):
+    from urllib.parse import parse_qs
+
+    import core
+
+    key = "catalog_" + src
+    state = get(db, key, {})
+    base = "search/vacancy?" + SOURCES[src] + "&" + ORDER
+    if not state:
+        top = load(base + "&page=0")
+        roles = top["searchClusters"]["professional_role"]["groups"]
+        state = {
+            "queries": list(partitions(roles)),
+            "page": 0,
+            "done": 0,
+            "received": 0,
+            "nroles": sum(v["count"] > 0 for v in roles.values()),
+            "partial": 0,
+            "started": time.time(),
+        }
+    if not state["queries"]:
+        return 0
+    query = state["queries"][0]
+    page = state["page"]
+    data = load(base + "&" + query + "&page=" + str(page))
+    result = data["vacancySearchResult"]
+    criteria = result["criteria"]
+    expected = parse_qs(query)
+    if int(criteria["page"]) != page or any(
+        set(map(str, criteria.get(k) or [])) != set(vals) for k, vals in expected.items()
+    ):
+        raise ValueError("unconfirmed catalog scope")
+    rows = [core.norm(v) for v in result["vacancies"]]
+    total = int(result["totalResults"])
+    nxt = result["paging"].get("next", {})
+    more = nxt.get("page") == page + 1 and not nxt.get("disabled", False)
+    state["received"] += len(rows)
+    children = []
+    if page == 0 and total > 2000:
+        if len(expected["professional_role"]) > 1:
+            children = ["professional_role=" + x for x in expected["professional_role"]]
+        elif "experience" not in expected:
+            xp = data["searchClusters"]["experience"]["groups"]
+            children = [query + "&experience=" + x for x, v in xp.items() if v["count"] > 0]
+        elif "industry" not in expected:
+            sectors = data["searchClusters"]["industry"]["groups"]
+            children = [query + "&" + x for x in partitions(sectors, "industry")]
+            state["partial"] += 1  # у части компаний может не быть отрасли
+    if children or not more:
+        state["queries"] = children + state["queries"][1:]
+        state["done"] += 1
+        state["page"] = 0
+        if not children and (page + 1) * 100 < total:
+            state["partial"] += 1
+    else:
+        state["page"] += 1
+    with db:
+        n = ingest(db, rows, src)
+        put(db, key, state)
+    return n
+
+
+def catalog_tick(db, w):
+    for src in SOURCES:
+        state = get(db, "catalog_" + src, {})
+        if state and not state["queries"]:
+            continue
+        n = catalog(db, src)
+        w.log("специальности", src, "новых", n)
+        time.sleep(2)

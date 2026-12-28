@@ -1,0 +1,64 @@
+"""One private working directory per run. Never log vacancy or profile data."""
+import gzip
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from store import Store
+
+
+def restore(store):
+    Path("private.json").write_bytes(store.get("private"))
+    conf = json.loads(Path("private.json").read_text())
+    Path("gemini.env").write_text("".join(f"{k}={v}\n" for k,v in conf["keys"].items()))
+    Path("pi").mkdir(mode=0o700)
+    Path("pi/auth.json").write_bytes(store.get("oauth"))
+    Path("login.json").write_bytes(store.get("login"))
+    state = json.loads(gzip.decompress(store.get("state")))
+    for name in ("applications.json","applied.jsonl","negotiations.json","rejected.json"):
+        Path(name).write_text(state[name])
+    Path("vacancies.sqlite3").write_bytes(gzip.decompress(store.get("queue")))
+
+
+def dry_run(store):
+    import browser, candidate, core, vacancy_flow as flow
+    good=True
+    with flow.database() as db:
+        assert flow.get(db,"seeded") and db.execute("pragma quick_check").fetchone()[0]=="ok"
+    print("Queue ready")
+    for step, check in [
+        ("Profile", lambda: browser.check()),
+        ("Search", lambda: "ready" if flow.search("BY",0)[0] else "empty"),
+        ("Decision", lambda: "ready" if core.dec_gate([dict(id=1,name="Python Intern")]) else "empty"),
+        ("Astra", lambda: "ready" if candidate.evaluate([dict(name="Python Intern",desc="Remote, part time, 15 hours per week. Maintain Python scripts.")]) else "empty"),
+    ]:
+        try:
+            status=check()
+        except Exception as exc:
+            status=type(exc).__name__
+        good = good and status=="ready"
+        print(step,status)
+    if not good:
+        raise RuntimeError("Not ready")
+    print("Dry checks passed. No submissions.")
+
+
+def main():
+    os.umask(0o077)
+    store=Store(json.loads(os.environ.pop("ASTRA_STORE")))
+    with tempfile.TemporaryDirectory() as folder:
+        os.chdir(folder)
+        restore(store)
+        if os.environ.get("CHECK_ONLY") != "false":
+            dry_run(store)
+        else:
+            raise RuntimeError("Live not enabled")
+
+
+if __name__=="__main__":
+    try:
+        main()
+    except Exception as exc:
+        print("Stopped",type(exc).__name__,getattr(exc,"code",0))
+        sys.exit(1)
