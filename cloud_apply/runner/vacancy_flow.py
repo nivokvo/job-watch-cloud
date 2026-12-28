@@ -467,25 +467,35 @@ def full_gate(db, w):
 
 
 def prescore(db,w):
-    rows=db.execute("""select id,data,p2 from jobs where stage='prescore' and retry<=?
-        order by coalesce(json_extract(data,'$._fast_until')>?,0) desc,p2 desc,checked limit 8""",
-        (time.time(),time.time())).fetchall()
+    now=time.time()
+    rows=db.execute("""select id,data,p2,checked,retry from jobs where stage='prescore' and retry<=?
+        order by coalesce(json_extract(data,'$._fast_until')>?,0) desc,p2 desc,checked limit 40""",
+        (now,now)).fetchall()
     if not rows:
         return 0
-    vs=[json.loads(r["data"]) for r in rows]
+    # Split timed-out batches to avoid losing the same group on a long posting.
+    if rows[0]["retry"]>0:
+        rows=rows[:4]
+    vs=[dict(json.loads(r["data"]),_gate_fit=r["p2"] or 0) for r in rows]
+    if len(rows)<8 and all(now-r["checked"]<20 for r in rows) and not any(v.get("_fast_until",0)>now for v in vs):
+        return 0
     pre=w.core.prescore(w.DB,vs)
+    n=0
     with db:
-        for r in rows:
+        for r,v in zip(rows,vs):
             vid=r["id"]
             decision=pre.get(vid)
             if decision is None:
-                db.execute("update jobs set retry=? where id=? and stage='prescore'",(time.time()+120,vid))
+                db.execute("update jobs set retry=? where id=? and stage='prescore' and data=?",
+                           (time.time()+180,vid,r["data"]))
                 continue
-            db.execute("update jobs set stage=?,retry=0,data=json_set(data,'$._screened',?) where id=? and stage='prescore' and data=?",
-                       ("gpt" if decision else "pre_no",time.time(),vid,r["data"]))
+            v.pop("_gate_fit",None)
+            v["_screened"]=time.time()
+            n+=db.execute("update jobs set stage=?,retry=0,data=? where id=? and stage='prescore' and data=?",
+                       ("gpt" if decision else "pre_no",json.dumps(v,ensure_ascii=False),vid,r["data"])).rowcount
     if not any(x is not None for x in pre.values()):
         raise RuntimeError("no preliminary scores")
-    return len(rows)
+    return n
 
 
 def review(db, w, model=None):

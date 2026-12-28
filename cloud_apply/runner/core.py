@@ -114,62 +114,178 @@ def tg(text, quiet=True):
 
 
 def _request_decision(body,key):
+    return _google(body,key,"decisions").get("answers") or {}
+
+
+def _google(body,key,endpoint):
     with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8") as header:
         header.write(f"x-goog-api-key: {key}\n")
         header.flush()
-        result=subprocess.run(["curl","-fsS","-m","35","-X","POST",
-            "https://generativelanguage.googleapis.com/v1beta/decisions",
+        result=subprocess.run(["curl","-fsS","-m","18" if endpoint.startswith("models/") else "35","-X","POST",
+            "https://generativelanguage.googleapis.com/v1beta/"+endpoint,
             "-H","@"+header.name,"-H","content-type: application/json","--data-binary","@-"],
             input=body,capture_output=True,text=True,encoding="utf-8",timeout=42)
-    return json.loads(result.stdout).get("answers") or {}
+    if getattr(result,"returncode",0):
+        # Count only a sanitized error category, never response bodies or headers.
+        code=re.search(r"\b[45]\d{2}\b",result.stderr or "")
+        category="timeout" if result.returncode==28 else (code[0] if code else "network")
+        prefix="text" if endpoint.startswith("models/") else "decision"
+        k=prefix+"_"+category
+        TEXT_STATS[k]=TEXT_STATS.get(k,0)+1
+        raise OSError(category)
+    return json.loads(result.stdout)
 
-# jobwatch.prescore and core.dec_one: preserve the old 8-item screen,
-# 5-point cutoff and independent second opinion on borderline roles.
+# Retain jobwatch.prescore's five-point threshold and eight-item batches.
 PRE_MIN=5
-DEC_RESCUE=1.2
+
+# The text stage uses the same eight-item briefs and distinct keys as the decision gate.
+TEXT_MODEL = "gemini-3.5-flash-lite"
+TEXT_STATS = dict(requests=0,successes=0,parallel=0,keys_used=0,rescued=0,errors=0)
+_text_keys = set()
+_text_cursor=0
+_BLOCKS=("none","office","schedule","sales","senior","region","contract")
+_TEXT_SCHEMA={
+    "type":"array","items":{"type":"object","properties":{
+        "i":{"type":"integer"},"a":{"type":"integer"},"b":{"type":"integer"},
+        "auto":{"type":"integer"},"block":{"type":"string","enum":list(_BLOCKS)},
+        "evidence":{"type":"string"}},
+        "required":["i","a","b","auto","block","evidence"]}
+}
 
 
-def dec_one(v):
-    import run as legacy
-    keys=list(CONF["keys"].values())
-    text=CONF["DEC_PROFILE"]+"\n"+legacy.brief(v)
-    body=json.dumps(dict(model="gemini-decision-2",input=text,questions=CONF["DEC_Q"]),ensure_ascii=False)
-    res=_request_decision(body,keys[int(v["id"])%len(keys)])
-    a={k:float(x["score"] if x.get("type")=="score" else x["noul"]) for k,x in res.items()}
-    if not set(CONF["DEC_Q"]).issubset(a):
-        return None
-    blocked=any(a[k]>=0.8 for k in CONF["DEC_BLOCK"])
-    return a["fit"]>=DEC_RESCUE and not blocked
+def _text_batch(vs,key,*,recheck=False):
+    fields=("name","exp","hours","formats","area","sal","req","resp_text","desc")
+    data=[dict(i=i,**{k:v.get(k) for k in fields}) for i,v in enumerate(vs)]
+    body=json.dumps({
+        "systemInstruction":{"parts":[{"text":CONF["MIDDLE_PROMPT"]+(CONF["REVIEW_PROMPT"] if recheck else "")}]},
+        "contents":[{"role":"user","parts":[{"text":json.dumps(data,ensure_ascii=False)}]}],
+        "generationConfig":{"responseMimeType":"application/json","responseJsonSchema":_TEXT_SCHEMA,
+                            "temperature":0.1,"thinkingConfig":{"thinkingLevel":"minimal"}}},ensure_ascii=False)
+    model="gemini-3.1-flash-lite" if recheck else TEXT_MODEL
+    try:
+        response=_google(body,key,"models/"+model+":generateContent")
+    except OSError as exc:
+        if recheck or str(exc) not in ("500","502","503","504","timeout"):
+            raise
+        TEXT_STATS["alternate"]=TEXT_STATS.get("alternate",0)+1
+        response=_google(body,key,"models/gemini-3.1-flash-lite:generateContent")
+    if len(response.get("candidates",[]))!=1:
+        return {}
+    result=response["candidates"][0]
+    if result.get("finishReason")!="STOP":
+        return {}
+    rows=json.loads("".join(p.get("text","") for p in result["content"]["parts"] if not p.get("thought")))
+    if not isinstance(rows,list):
+        return {}
+    out={}
+    for r in rows:
+        if not isinstance(r,dict) or type(r.get("i")) is not int or not 0<=r["i"]<len(vs):
+            continue
+        vid=vs[r["i"]]["id"]
+        if vid in out:
+            out[vid]=None
+            continue
+        if not all(type(r.get(k)) is int and 0<=r[k]<=limit for k,limit in (("a",10),("b",10),("auto",100))):
+            continue
+        if r.get("block") not in _BLOCKS or not isinstance(r.get("evidence"),str):
+            continue
+        out[vid]=r
+    return {k:v for k,v in out.items() if v is not None}
+
+
+def _screen(v,r):
+    # A and B are alternatives. A genuine hard conflict needs a quote from this posting.
+    quote=" ".join(r["evidence"].casefold().split())
+    body=" ".join((v.get("desc") or "").casefold().split())
+    grounded=10<=len(quote)<=160 and quote in body
+    strong=r["a"]>=PRE_MIN or (r["auto"]>=75 and r["b"]>=PRE_MIN)
+    if r["block"]!="none":
+        if grounded and r["block"]=="contract":
+            return "blocked"
+        if not grounded or strong or v.get("_gate_fit",0)>=0.5:
+            return "review"
+        return "blocked"
+    if strong:
+        if grounded and (r["a"]>=9 or (r["auto"]>=85 and r["b"]>=8)):
+            return "pass"
+        if v.get("_gate_fit",0)<0.2 or not grounded:
+            return "review"
+        return "pass"
+    if not grounded or r["a"]>=3 or r["auto"]>=65 or v.get("_gate_fit",0)>=0.3:
+        return "review"
+    return "weak"
 
 
 def prescore(store,vs):
-    keep=("id","name","company","sal","exp","hours","req","resp_text","desc","formats","area")
-    payload=[{k:v.get(k) for k in keep} for v in vs]
-    for v in payload:
-        v["desc"]=(v.get("desc") or "")[:1500]
-    try:
-        raw=json.loads(store.request("score",json.dumps(payload,ensure_ascii=False).encode(),"POST"))
-        pre={int(k):x for k,x in raw.items() if isinstance(x,dict) and type(x.get("score")) in (float,int)}
-    except (ValueError,OSError,AttributeError,TypeError):
-        pre={}
+    global _text_cursor
+    if not vs:
+        return {}
+    keys=list(dict.fromkeys(CONF["keys"].values()))[:5]
+    if not keys or len(vs)>len(keys)*8:
+        raise ValueError("invalid batch")
+    # Keep one small request for a trickle, and up to five concurrent ones on bursts.
+    width=min(len(keys),math.ceil(len(vs)/8))
+    TEXT_STATS["parallel"]=max(TEXT_STATS["parallel"],width)
     out={}
     second=[]
-    for v in vs:
-        result=pre.get(v["id"])
-        if result is None:
-            second.append(v)
-        elif result["score"]>=PRE_MIN:
-            out[v["id"]]=True
-        elif result["score"]>=3 and "блокер" not in str(result.get("why","")).lower():
-            second.append(v)
-        else:
-            out[v["id"]]=False
+    with ThreadPoolExecutor(max_workers=width) as pool:
+        jobs=[]
+        for i in range(width):
+            slot=(_text_cursor+i)%len(keys)
+            batch=vs[i*8:(i+1)*8]
+            jobs.append((slot,batch,pool.submit(_text_batch,batch,keys[slot])))
+        _text_cursor=(_text_cursor+width)%len(keys)
+        TEXT_STATS["requests"]+=width
+        for slot,batch,job in jobs:
+            try:
+                pre=job.result()
+            except (ValueError,TypeError,KeyError,AttributeError,OSError,subprocess.SubprocessError):
+                pre={}
+            if pre:
+                _text_keys.add(slot)
+                TEXT_STATS.update(keys_used=len(_text_keys),successes=TEXT_STATS["successes"]+1)
+            TEXT_STATS["errors"]+=len(batch)-len(pre)
+            for v in batch:
+                vid=v["id"]
+                if vid not in pre:
+                    continue
+                r=pre[vid]
+                verdict=_screen(v,r)
+                v["_gemini"]={k:r[k] for k in ("a","b","auto","block")}
+                v["_gemini"]["result"]=verdict
+                if verdict=="review":
+                    second.append((slot,v))
+                else:
+                    out[vid]=verdict=="pass"
     if second:
+        # Keep each disputed brief on its own key. One second read per batch
+        # rather than a separate Decision request per vacancy.
+        batches={slot:[v for i,v in second if i==slot] for slot,_ in second}
         with ThreadPoolExecutor(max_workers=5) as pool:
-            jobs=[(v["id"],pool.submit(dec_one,v)) for v in second]
-            for vid,job in jobs:
+            jobs=[(batch,pool.submit(_text_batch,batch,keys[slot],recheck=True))
+                  for slot,batch in batches.items()]
+            TEXT_STATS["reviews"]=TEXT_STATS.get("reviews",0)+len(jobs)
+            for batch,job in jobs:
                 try:
-                    out[vid]=job.result()
-                except (ValueError,TypeError,KeyError,OSError,subprocess.SubprocessError):
-                    pass
+                    checks=job.result()
+                except (ValueError,TypeError,KeyError,AttributeError,OSError,subprocess.SubprocessError):
+                    checks={}
+                for v in batch:
+                    vid=v["id"]
+                    r=checks.get(vid)
+                    if r is None:
+                        TEXT_STATS["review_missing"]=TEXT_STATS.get("review_missing",0)+1
+                        continue
+                    first=v["_gemini"]
+                    quote=" ".join(r["evidence"].casefold().split())
+                    grounded=10<=len(quote)<=160 and quote in " ".join((v.get("desc") or "").casefold().split())
+                    if r["block"]!="none" and not grounded and first["block"]=="none":
+                        choice=first["a"]>=6 or first["b"]>=6 and first["auto"]>=75
+                    else:
+                        choice=r["block"]=="none" and (r["a"]>=6 or r["b"]>=5 and r["auto"]>=75
+                            or (v.get("_gate_fit",0)>=0.5 and max(r["a"],r["b"])>=4))
+                    out[vid]=choice
+                    first["review"]=[r["a"],r["b"],r["auto"],r["block"]]
+                    first["result"]="rescued" if choice else "checked_no"
+                    TEXT_STATS["rescued"]+=int(choice)
     return out

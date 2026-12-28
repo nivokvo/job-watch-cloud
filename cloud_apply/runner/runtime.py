@@ -90,9 +90,11 @@ def checkpoint(db):
 def progress(db):
     counts=dict(db.execute("select stage,count(*) from jobs group by stage"))
     tracks=dict(db.execute("select json_extract(data,'$._track'), count(*) from jobs where score is not null and json_extract(data,'$._track') is not null group by 1"))
-    STATUS.update(counts=counts,checked=time.time(),sent=a.read(a.STATE,{}).get("sent",0),gemini=dict(core.METRICS),tracks=tracks)
+    STATUS.update(counts=counts,checked=time.time(),sent=a.read(a.STATE,{}).get("sent",0),gemini=dict(core.METRICS),text_gemini=dict(core.TEXT_STATS),tracks=tracks)
     STATUS["fast_pending"]=db.execute("select count(*) from jobs where first>? and json_extract(data,'$._fast_until')>? and stage in ('gemini','full','details','prescore','gpt','ready')",(time.time()-970,time.time())).fetchone()[0]
     STATUS["scoring"]=dict(candidate.STATS)
+    STATUS["middle_results"]=dict(db.execute("""select json_extract(data,'$._gemini.result'),count(*)
+        from jobs where json_extract(data,'$._gemini.result') is not null group by 1"""))
     write_usage(db)
     if candidate.STATS.get("reserve") and time.time()-flow.get(db,"reserve_note",0)>86400:
         msg=("Сохранил последние 20% лимита основного аккаунта." if candidate.STATS["reserve"]=="protected"
@@ -150,6 +152,12 @@ def run(store):
             if not flow.get(db,"restored_screen"):
                 db.execute("update jobs set stage='prescore' where stage='gpt'")
                 flow.put(db,"restored_screen",True)
+            # Reconsider previous text rejections and unscored candidates once.
+            # Do not revisit jobs with a final decision, reservation or submission.
+            if not flow.get(db,"text_screen_v2"):
+                db.execute("""update jobs set stage='prescore',retry=0
+                              where stage in ('pre_no','gpt') and score is null""")
+                flow.put(db,"text_screen_v2",True)
     a.LIVE.write_text("applications-only")
     me=sys.modules[__name__]
     stop=threading.Event()
