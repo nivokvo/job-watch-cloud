@@ -158,6 +158,15 @@ def run(store):
                 db.execute("""update jobs set stage='prescore',retry=0
                               where stage in ('pre_no','gpt') and score is null""")
                 flow.put(db,"text_screen_v2",True)
+            if not flow.get(db,"verified_fit_v1"):
+                # Revisit prior strong matches only. Keep the old result for audit.
+                db.execute("""update jobs set stage='gpt',retry=0,
+                    data=json_set(data,'$._prior_score',score,'$._prior_reason',reason,'$._screened',0),
+                    reason='',score=null
+                    where stage='gpt_no' and
+                    (reason='age_or_demand' or (reason='fit' and score>=5 and
+                    (json_extract(data,'$._gemini.a')>=7 or json_extract(data,'$._gemini.auto')>=80)))""")
+                flow.put(db,"verified_fit_v1",True)
     a.LIVE.write_text("applications-only")
     me=sys.modules[__name__]
     stop=threading.Event()

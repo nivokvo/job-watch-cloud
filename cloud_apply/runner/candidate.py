@@ -107,8 +107,17 @@ def decision(v, r):
         return dict(out,reason="automation")
     if sc < 6 or v.get("test") or r["compatible"] is not True or r["needs_manual"] is not False:
         return out
+    if re.search(r"\bfree internship\b|unpaid internship|неоплачиваемая стажировка|стажировка без оплаты",
+                 v["desc"],re.I):
+        return dict(out,reason="unpaid")
+    if re.search(r"без сопроводительного письма|откликнитесь без письма|звонки клиентам для напоминания",
+                 v["desc"],re.I):
+        return dict(out,reason="employer_request")
+    if re.search(r"\bразов(?:ая|ый|ое) (?:задач|проект|заказ|работ)|\bфриланс(?:а|е|ом|у)?\b|"
+                 r"\b(?:ищем|ищу|нужен|требуется|работа для|в качестве)\s+(?:\w+\s+){0,2}фрилансер\w*",v["desc"],re.I):
+        return dict(out,reason="one_off")
     if re.search(
-        r"игнорир|ignore (?:previous|the)|системн\w+ (?:инструкц|промпт)|отклик\w* (?:укаж|напиш|прилож)|в сопроводительн|разов(?:ая|ый|ое) (?:задач|проект|заказ|работ)|фриланс",
+        r"игнорир|ignore (?:previous|the)|системн\w+ (?:инструкц|промпт)|отклик\w* (?:укаж|напиш|прилож)|в сопроводительн",
         v["desc"],
         re.IGNORECASE,
     ):
@@ -151,6 +160,13 @@ RATING_SCHEMA = {"type":"object","properties":{"rows":{"type":"array","items":{
     "type":"object","properties":{k:{"type":v} for k,v in RATING_FIELDS.items()},
     "additionalProperties":False,"required":list(RATING_FIELDS)}}},
     "additionalProperties":False,"required":["rows"]}
+
+
+RATING_FIELDS["reason"]="string"
+RATING_SCHEMA["properties"]["rows"]["items"]["properties"]["reason"]={
+    "type":"string","enum":["ok","schedule","location","experience","language","calls","sales","unpaid",
+    "employer_request","manual_work","unrelated","unclear"]}
+RATING_SCHEMA["properties"]["rows"]["items"]["required"]=list(RATING_FIELDS)
 
 
 def pi_chatgpt(data, system=None, schema=None):
@@ -313,12 +329,24 @@ def score_batch(vs, pick):
             raise ValueError("invalid score")
         track=row["track"]
         ok=track=="A" or (track=="B" and auto>=80)
-        reason="fit"
-        if ok and sc>=6 and row["compatible"] is True and row["needs_manual"] is False:
-            if pick.verdict(v,row)[0]:
-                chosen.append(i)
+        reason=row["reason"]
+        if reason not in RATING_SCHEMA["properties"]["rows"]["items"]["properties"]["reason"]["enum"]:
+            raise ValueError("invalid reason")
+        if row["needs_manual"] is True:
+            reason="employer_request"
+        elif reason=="ok":
+            if row["compatible"] is not True:
+                reason="incompatible"
+            elif not ok:
+                reason="automation" if track=="B" else "unrelated"
+            elif sc<6:
+                reason="low_score"
             else:
-                reason="age_or_demand"
+                # The preliminary pass only unlocks the full-text check. It cannot send.
+                if pick.verdict(v,dict(row,reviewed_match=True))[0]:
+                    chosen.append(i)
+                else:
+                    reason="age_or_demand"
         results.append(dict(score=sc,track=track if ok else "skip",auto_pct=auto,reason=reason))
     if chosen:
         narrow=[vs[i] for i in chosen]
@@ -332,6 +360,10 @@ def score_batch(vs, pick):
         for i,d in zip(chosen,drafts):
             d["generator"]=compose.source
             d["score"]=min(d["score"],results[i]["score"])
+            if d["reason"]=="draft":
+                d["reviewed_match"]=d.get("track")==results[i]["track"]
+            elif d["reason"]=="fit":
+                d["reason"]="full_check"
             results[i]=d
     return results
 

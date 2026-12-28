@@ -70,7 +70,13 @@ def verdict(v, sc, model_today=0, w=None):
         return None, "посредник или реферал"
     if bans_ai(why):
         return None, "запрет ИИ"
-    if s < CROWD_OK and ((v.get("resp") or 0) >= RESP_MAX or age(v.get("pub")) > AGE_MAX):
+    # Age and demand are preferences. Only a verified active matching role
+    # with a second full-description check can use the reduced threshold.
+    popular = (v.get("resp") or 0) >= RESP_MAX
+    qualified = sc.get("reviewed_match") is True and bool(v.get("verified_active")) and (
+        sc.get("track")=="A" or (sc.get("track")=="B" and sc.get("auto_pct",0)>=80))
+    cutoff = (8 if popular else 7) if qualified else CROWD_OK
+    if s < cutoff and (popular or age(v.get("pub")) > AGE_MAX):
         return None, "50+ откликов или старше 3 дней"
     if s >= MIN_SCORE:
         return "opus", ""
