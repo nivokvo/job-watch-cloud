@@ -43,6 +43,8 @@ def custom_response(v):
 
 def route(v, r, second=False):
     if custom_response(v) or r["action"]=="manual":
+        if r["block"]!="none" or not all(r[k] for k in ("access_ok","skills_ok","time_ok")):
+            return "uncertain" if not second and (strong(v) or v.get("_gate_fit",0)>=.75) else "screen_no"
         return "review_needed"
     if not grounded(v,r):
         return "review_needed" if second else "uncertain"

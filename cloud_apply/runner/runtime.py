@@ -172,6 +172,7 @@ def run(store):
                     (json_extract(data,'$._gemini.a')>=7 or json_extract(data,'$._gemini.auto')>=80)))""")
                 flow.put(db,"verified_fit_v1",True)
             flow.reconsider(db,state["attempts"])
+            flow.reviewed_matches(db,state,candidate)
     a.LIVE.write_text("applications-only")
     me=sys.modules[__name__]
     stop=threading.Event()

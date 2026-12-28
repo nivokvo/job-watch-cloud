@@ -34,3 +34,21 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not pick.verdict(v,dict(checked,track="B",auto_pct=79))[0]
     assert pick.verdict(v,dict(checked,track="B",auto_pct=80))[0]
     assert not pick.verdict(v,dict(checked,score=6))[0]
+    import vacancy_flow as flow
+    reviewed=dict(v,name="Role",company="Employer",id=17)
+    item=dict(reviewed,letter="specific text",resume="R",score=9,track="A",auto_pct=30,expires=time.time()+300)
+    c.CONF["reviewed_letters"]={"17":item}
+    assert c.valid_letter(item["letter"],reviewed)
+    assert not c.valid_letter(item["letter"])
+    assert not c.valid_letter(item["letter"],dict(reviewed,desc="Changed"))
+    assert not c.reviewed_letter(18,item["letter"],"R")
+    assert not c.reviewed_letter(17,item["letter"],"wrong")
+    db=flow.database(":memory:")
+    flow.ingest(db,[reviewed],"BY")
+    flow.move(db,17,"review_needed",data=json.dumps(reviewed))
+    flow.reviewed_matches(db,{"attempts":{"17":1}},c)
+    assert db.execute("select stage from jobs").fetchone()[0]=="review_needed"
+    flow.reviewed_matches(db,{"attempts":{}},c)
+    assert db.execute("select stage from jobs").fetchone()[0]=="ready"
+    item["expires"]=0
+    assert not c.valid_letter(item["letter"],reviewed)

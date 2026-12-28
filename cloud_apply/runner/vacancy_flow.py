@@ -525,9 +525,14 @@ def shortlist_tick(db,w):
                 continue
             v.pop("_gate_fit",None)
             v["_screened"]=now
+            check=v.get("_check2") or v.get("_check1") or {}
+            reason="gemini_final"
+            if stage=="review_needed":
+                from shortlist import custom_response
+                reason="employer_request" if custom_response(v) or check.get("action")=="manual" else "conflicting_assessments"
             n+=db.execute("""update jobs set stage=?,data=?,retry=0,reason=?
                 where id=? and stage='shortlist' and data=?""",
-                (stage,json.dumps(v,ensure_ascii=False),"gemini_final" if stage!="gpt" else "",v["id"],r["data"])).rowcount
+                (stage,json.dumps(v,ensure_ascii=False),reason if stage!="gpt" else "",v["id"],r["data"])).rowcount
     return n
 
 
@@ -608,6 +613,26 @@ def review(db, w, model=None):
     return len(group)
 
 
+def reviewed_matches(db, state, candidate):
+    """Only promote explicitly reviewed, unchanged, unattempted openings."""
+    for vid,item in candidate.CONF.get("reviewed_letters",{}).items():
+        if vid in state["attempts"] or not vid.isdecimal():
+            continue
+        row=db.execute("select data from jobs where id=? and stage='review_needed'",(vid,)).fetchone()
+        if not row:
+            continue
+        v=json.loads(row["data"])
+        if not candidate.reviewed_letter(vid,item["letter"],item["resume"],v):
+            continue
+        if not 6<=item["score"]<=10 or v.get("_proposal"):
+            continue
+        v["_proposal"]=dict(model=candidate.ROUTE,generator="reviewed",reason="draft",
+            reviewed_match=True,**{k:item[k] for k in ("letter","resume","score","track","auto_pct")})
+        db.execute("""update jobs set stage='ready',reason='reviewed',score=?,data=?
+            where id=? and stage='review_needed' and data=?""",
+            (item["score"],json.dumps(v,ensure_ascii=False),vid,row["data"]))
+
+
 def send_next(db, w, state, reader=refresh):
     import applications as a
     import candidate
@@ -640,7 +665,8 @@ def send_next(db, w, state, reader=refresh):
         or not candidate.valid_letter(d["letter"], v)
         or d.get("model") != candidate.ROUTE
         or d["score"] != r["score"]
-        or d.get("generator") not in (candidate.MODEL,candidate.BACKUP)
+        or not (d.get("generator") in (candidate.MODEL,candidate.BACKUP)
+                or d.get("generator")=="reviewed" and candidate.reviewed_letter(vid,d["letter"],d["resume"],v))
     ):
         with db:
             move(db, r["id"], "manual", "policy")

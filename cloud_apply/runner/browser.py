@@ -102,7 +102,7 @@ def check():
 
 def apply(vid, resume, letter):
     import applications, candidate
-    if not applications.live() or resume not in candidate.RESUMES or not candidate.valid_letter(letter):
+    if not applications.live() or resume not in candidate.RESUMES or not (candidate.valid_letter(letter) or candidate.reviewed_letter(vid,letter,resume)):
         return out(ok=False, reason="policy")
     if re.search(r"mnist|digit recognition network",letter,re.I):
         return out(ok=False,reason="policy")

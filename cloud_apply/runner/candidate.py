@@ -88,7 +88,23 @@ APPROVED = frozenset(
 )
 
 
+def reviewed_letter(vid, body, resume, vacancy=None):
+    item=CONF.get("reviewed_letters",{}).get(str(vid))
+    if not item or item.get("expires",0)<=time.time() or resume not in RESUMES:
+        return False
+    if not body or item.get("letter")!=body or item.get("resume")!=resume:
+        return False
+    if vacancy is None:
+        return True
+    return (str(vacancy.get("id"))==str(vid) and
+            all(item.get(k) and item[k]==vacancy.get(k) for k in ("name","company","desc")))
+
+
 def valid_letter(body, vacancy=None):
+    if vacancy and isinstance(body,str):
+        item=CONF.get("reviewed_letters",{}).get(str(vacancy.get("id")),{})
+        if reviewed_letter(vacancy.get("id"),body,item.get("resume"),vacancy):
+            return True
     if not isinstance(body, str) or body not in APPROVED:
         return False
     return vacancy is None or TEST_SENTENCE not in body or hiring_test(vacancy)
