@@ -12,8 +12,8 @@ def check(command, **kw):
     assert max(map(len,command)) < 1024
     assert command[-2:] == ["--data-binary","@-"]
     assert len(kw["input"].encode()) > 131072
-    assert len(json.loads(kw["input"])["questions"]) == 40
-    return SimpleNamespace(stdout='{"answers":{"v1":{"noul":0.5},"o1":{"noul":0}}}')
+    assert len(json.loads(kw["input"])["questions"]) == 24
+    return SimpleNamespace(stdout='{"answers":{"v1":{"noul":0.5},"b1":{"noul":0.1},"o1":{"noul":0}}}')
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -22,5 +22,5 @@ with tempfile.TemporaryDirectory() as tmp:
     Path("gemini.env").write_text("GEMINI_API_KEY=sample")
     core=importlib.import_module("core")
     with patch.object(core.subprocess,"run",side_effect=check):
-        result=core.dec_gate([dict(id=i,name="role",desc="я"*2500) for i in range(20)],full=True)
+        result=core.dec_gate([dict(id=i,name="role",desc="я"*3600) for i in range(8)],full=True)
         assert result[1]==dict(fit=0.5,office=0.0)

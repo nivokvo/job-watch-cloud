@@ -251,7 +251,7 @@ RESERVE_PERCENT=20
 
 def check_backup_quota(env,folder):
     from quota import remaining
-    left=remaining(env,shutil.which("codex"),folder)
+    left=remaining(env,shutil.which("codex"),folder,STATS)
     STATS["remaining_pct"]=left
     if left is None or left<=RESERVE_PERCENT:
         STATS["reserve"]="unknown" if left is None else "protected"
@@ -316,7 +316,12 @@ def ask(data,system,schema):
 def score_batch(vs, pick):
     import run as legacy
     def score(briefs):
-        rows,_=ask(briefs,CONF["SCORE_PROMPT"],RATING_SCHEMA)
+        rules = (" Различай требования к первому отклику и последующие этапы отбора. "
+                 "Если тест или интервью только после отклика, это само по себе не employer_request. "
+                 "Обязательные вопросы, анкета, контакт или кодовое слово при отклике требуют ручного ответа. "
+                 "Учитывай задачи по сбору, сверке и анализу данных даже у ассистентов. "
+                 "Опыт как плюс не обязательный стаж. Для отказа выбирай конкретную причину.")
+        rows,_=ask(briefs,CONF["SCORE_PROMPT"]+rules,RATING_SCHEMA)
         return rows
     ratings=legacy.score(vs,chatgpt=score)
     results=[]
@@ -332,7 +337,7 @@ def score_batch(vs, pick):
         reason=row["reason"]
         if reason not in RATING_SCHEMA["properties"]["rows"]["items"]["properties"]["reason"]["enum"]:
             raise ValueError("invalid reason")
-        if row["needs_manual"] is True:
+        if row["needs_manual"] is True and reason=="ok":
             reason="employer_request"
         elif reason=="ok":
             if row["compatible"] is not True:
@@ -352,7 +357,7 @@ def score_batch(vs, pick):
         narrow=[vs[i] for i in chosen]
         def compose(data):
             payload=dict(facts=FACTS,topics={k:[v[0],v[2]] for k,v in TOPICS.items()},resumes=RESUMES,vacancies=data)
-            rows,source=ask(payload,PROMPT,SCHEMA)
+            rows,source=ask(payload,PROMPT+" В quote скопируй из desc непрерывный фрагмент 10–240 символов, подтверждающий конкретную задачу task. Без пересказа, многоточий и склейки фраз.",SCHEMA)
             STATS["letters"]=STATS.get("letters",0)+len(data)
             compose.source=source
             return rows

@@ -364,7 +364,7 @@ def details(db, w, limit=4, delay=time.sleep, reader=refresh):
     # Сначала самые сильные оценки из каждой группы, независимо от файла и даты.
     # В каждой группе одно место для самой давней записи, чтобы очередь двигалась.
     def ranked(where):
-        top = db.execute(q + where + " order by p1 desc,first,id limit ?", (now,limit)).fetchall()
+        top = db.execute(q + where + " order by (reason='stale') desc,p1 desc,first,id limit ?", (now,limit)).fetchall()
         if len(top) > 2:
             oldest = db.execute(q + where + " order by first,id limit 1", (now,)).fetchone()
             if oldest and oldest["id"] not in {r["id"] for r in top[:2]}:
@@ -442,12 +442,15 @@ def details(db, w, limit=4, delay=time.sleep, reader=refresh):
 
 def full_gate(db, w):
     rows = db.execute(
-        "select id,data from jobs where stage='full' and retry<=? order by json_extract(data,'$._fast_until') desc,seen>0 desc,checked limit 100",
+        "select id,data from jobs where stage='full' and retry<=? order by json_extract(data,'$._fast_until') desc,seen>0 desc,checked limit 40",
         (time.time(),),
     ).fetchall()
     if not rows:
         return 0
-    results = w.core.dec_gate([json.loads(r["data"]) for r in rows], full=True)
+    try:
+        results = w.core.dec_gate([json.loads(r["data"]) for r in rows], full=True)
+    except RuntimeError:
+        results = {}
     with db:
         for r in rows:
             if db.execute("select stage from jobs where id=?", (r["id"],)).fetchone()[0] != "full":
@@ -492,10 +495,56 @@ def prescore(db,w):
             v.pop("_gate_fit",None)
             v["_screened"]=time.time()
             n+=db.execute("update jobs set stage=?,retry=0,data=? where id=? and stage='prescore' and data=?",
-                       ("gpt" if decision else "pre_no",json.dumps(v,ensure_ascii=False),vid,r["data"])).rowcount
+                       ("shortlist" if decision else "pre_no",json.dumps(v,ensure_ascii=False),vid,r["data"])).rowcount
     if not any(x is not None for x in pre.values()):
         raise RuntimeError("no preliminary scores")
     return n
+
+
+
+def shortlist_tick(db,w):
+    now=time.time()
+    rows=db.execute("""select id,data,p2,checked,retry from jobs where stage='shortlist' and retry<=?
+        order by coalesce(json_extract(data,'$._fast_until')>?,0) desc,
+        coalesce(json_extract(data,'$._prior_score'),0) desc,checked limit 40""",(now,now)).fetchall()
+    if not rows:
+        return 0
+    if rows[0]["retry"]:
+        rows=rows[:3]
+    vs=[dict(json.loads(r["data"]),_gate_fit=r["p2"] or 0) for r in rows]
+    if len(rows)<8 and all(now-v.get("_screened",0)<45 and v.get("_fast_until",0)<=now for v in vs):
+        return 0
+    results=w.core.finalists(vs)
+    n=0
+    with db:
+        for v,r in zip(vs,rows):
+            stage=results.get(v["id"])
+            if stage not in ("screen_no","review_needed","gpt"):
+                db.execute("update jobs set retry=? where id=? and stage='shortlist' and data=?",
+                           (now+180,v["id"],r["data"]))
+                continue
+            v.pop("_gate_fit",None)
+            v["_screened"]=now
+            n+=db.execute("""update jobs set stage=?,data=?,retry=0,reason=?
+                where id=? and stage='shortlist' and data=?""",
+                (stage,json.dumps(v,ensure_ascii=False),"gemini_final" if stage!="gpt" else "",v["id"],r["data"])).rowcount
+    return n
+
+
+def reconsider(db, attempts):
+    """One migration. Never reopen any submitted, attempted or reserved job."""
+    if get(db,"shortlist_v1"):
+        return
+    db.execute("update jobs set stage='shortlist' where stage='gpt'")
+    for row in db.execute("""select id,score,reason,data from jobs where stage='gpt_no' and
+        (score>=6 or (score=5 and reason in ('manual_work','fit','full_check','unclear'))
+        or (score>=4 and json_extract(data,'$._gemini.a')>=8))""").fetchall():
+        if str(row["id"]) in attempts or json.loads(row["data"]).get("_proposal"):
+            continue
+        db.execute("""update jobs set stage='shortlist',retry=0,
+            data=json_set(data,'$._prior_score',score,'$._prior_reason',reason,'$._screened',0),
+            score=null,reason='' where id=? and stage='gpt_no'""",(row["id"],))
+    put(db,"shortlist_v1",True)
 
 
 def review(db, w, model=None):
@@ -512,6 +561,7 @@ def review(db, w, model=None):
     urgent=sum(a.is_new(json.loads(r["data"]),now) for r in recent)
     batch=15
     take = min(len(recent), max(urgent,8,batch-len(history)))
+    original = {r["id"]:r["data"] for r in recent+history}
     group = []
     with db:
         for r in recent[:take] + history[: batch - take]:
@@ -545,11 +595,14 @@ def review(db, w, model=None):
                 elif candidate.valid_letter(d["letter"], v):
                     stage = "ready"
                     v["_proposal"] = d
+            if stage=="gpt_no" and d["score"]>=6 and reason in (
+                    "unverified","employer_request","age_or_demand","manual","identical"):
+                stage = "review_needed"
             v["_track"]=d.get("track","skip")
             v["_auto_pct"]=d.get("auto_pct")
             db.execute(
-                "update jobs set stage=?,reason=?,score=?,reviewed=?,data=? where id=? and stage='gpt'",
-                (stage, reason, d["score"], now, json.dumps(v, ensure_ascii=False), v["id"]),
+                "update jobs set stage=?,reason=?,score=?,reviewed=?,data=? where id=? and stage='gpt' and data=?",
+                (stage, reason, d["score"], now, json.dumps(v, ensure_ascii=False), v["id"], original[v["id"]]),
             )
             w.log(candidate.ROUTE, v["id"], d["score"], stage, reason)
     return len(group)
@@ -671,8 +724,10 @@ def search_tick(db, w):
 
 
 def filter_tick(db, w):
-    n = gate(db, w.core.dec_gate, w.DEC_S1,limit=500)
-    m = full_gate(db, w)
+    try:
+        n = gate(db, w.core.dec_gate, w.DEC_S1,limit=500)
+    finally:
+        m = full_gate(db, w)
     if n or m:
         w.log("Decision", n, "по описаниям", m)
     return n + m

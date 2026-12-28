@@ -75,7 +75,10 @@ def verdict(v, sc, model_today=0, w=None):
     popular = (v.get("resp") or 0) >= RESP_MAX
     qualified = sc.get("reviewed_match") is True and bool(v.get("verified_active")) and (
         sc.get("track")=="A" or (sc.get("track")=="B" and sc.get("auto_pct",0)>=80))
-    cutoff = (8 if popular else 7) if qualified else CROWD_OK
+    flexible_remote = "REMOTE" in (v.get("formats") or []) and re.search(
+        r"гибк(?:ий|ого|им) (?:рабоч(?:ий|его|им) )?график|частичн\w* занятост",
+        v.get("desc") or "", re.I)
+    cutoff = (8 if popular and not flexible_remote else 7) if qualified else CROWD_OK
     if s < cutoff and (popular or age(v.get("pub")) > AGE_MAX):
         return None, "50+ откликов или старше 3 дней"
     if s >= MIN_SCORE:

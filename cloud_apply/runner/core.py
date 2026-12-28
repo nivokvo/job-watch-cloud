@@ -35,7 +35,7 @@ def _gate_line(v, full):
             f"формат: {','.join(v.get('formats') or []) or 'не указан'} | зп: {v.get('sal') or 'не указана'} | опыт: {v.get('exp') or '?'} | ")
     if full:
         d = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", v.get("desc") or ""))).strip()
-        return head + "описание: " + d[:2500]
+        return head + "описание: " + d[:12000]
     snip = ((v.get("req") or "") + " " + (v.get("resp_text") or "")).strip() or (v.get("desc") or "")[:300]
     return head + snip[:300]
 
@@ -54,12 +54,14 @@ def _decision_batch(vs, full, key):
         line = _gate_line(v, full)
         questions[f"v{v['id']}"] = {"type":"noul", "instructions":(GATE_Q2 if full else GATE_Q1)+line}
         if full:
+            questions[f"b{v['id']}"] = {"type":"noul","instructions":
+                "Составляют ли основную часть работы повторяемые операции над данными, файлами или документами с проверяемым результатом, которые кандидат сможет автоматизировать даже вне ИТ? "+line}
             questions[f"o{v['id']}"] = {"type":"noul","instructions":GATE_QO+line}
     body=json.dumps({"model":"gemini-decision-2","input":GATE_PROFILE,"questions":questions},ensure_ascii=False)
     answers=_request_decision(body,key)
     scores={k:float(v["noul"]) for k,v in answers.items() if k in questions}
-    return {int(k[1:]): ({"fit":val,"office":scores.get("o"+k[1:])} if full else val)
-            for k,val in scores.items() if k.startswith("v")}
+    return {int(k[1:]): ({"fit":max(val,scores["b"+k[1:]]),"office":scores.get("o"+k[1:])} if full else val)
+            for k,val in scores.items() if k.startswith("v") and (not full or "b"+k[1:] in scores)}
 
 
 def dec_gate(vs, full=False):
@@ -72,7 +74,7 @@ def dec_gate(vs, full=False):
     keys=list(dict.fromkeys(env[k].strip() for k in sorted(env) if re.fullmatch(r"GEMINI_API_KEY(_\d+)?",k) and env[k].strip()))[:5]
     if not keys:
         raise RuntimeError("no screening credentials")
-    cap=20 if full else 100
+    cap=8 if full else 100
     out={}
     for offset in range(0,len(vs),cap*len(keys)):
         wave=vs[offset:offset+cap*len(keys)]
@@ -153,13 +155,26 @@ _TEXT_SCHEMA={
 }
 
 
-def _text_batch(vs,key,*,recheck=False):
+def _text_batch(vs,key,*,recheck=False,final=False):
+    schema=_TEXT_SCHEMA
+    prompt=CONF["MIDDLE_PROMPT"]
+    if final:
+        from shortlist import RULES, AUDIT
+        schema=json.loads(json.dumps(schema))
+        schema["items"]["properties"]["action"]={"type":"string","enum":["final","manual","skip"]}
+        schema["items"]["required"].append("action")
+        for key_name in ("skills_ok","time_ok","access_ok","process"):
+            schema["items"]["properties"][key_name]={"type":"boolean"}
+            schema["items"]["required"].append(key_name)
+        prompt+=RULES+AUDIT
+    elif recheck:
+        prompt+=CONF["REVIEW_PROMPT"]
     fields=("name","exp","hours","formats","area","sal","req","resp_text","desc")
     data=[dict(i=i,**{k:v.get(k) for k in fields}) for i,v in enumerate(vs)]
     body=json.dumps({
-        "systemInstruction":{"parts":[{"text":CONF["MIDDLE_PROMPT"]+(CONF["REVIEW_PROMPT"] if recheck else "")}]},
+        "systemInstruction":{"parts":[{"text":prompt}]},
         "contents":[{"role":"user","parts":[{"text":json.dumps(data,ensure_ascii=False)}]}],
-        "generationConfig":{"responseMimeType":"application/json","responseJsonSchema":_TEXT_SCHEMA,
+        "generationConfig":{"responseMimeType":"application/json","responseJsonSchema":schema,
                             "temperature":0.1,"thinkingConfig":{"thinkingLevel":"minimal"}}},ensure_ascii=False)
     model="gemini-3.1-flash-lite" if recheck else TEXT_MODEL
     try:
@@ -188,6 +203,10 @@ def _text_batch(vs,key,*,recheck=False):
         if not all(type(r.get(k)) is int and 0<=r[k]<=limit for k,limit in (("a",10),("b",10),("auto",100))):
             continue
         if r.get("block") not in _BLOCKS or not isinstance(r.get("evidence"),str):
+            continue
+        if final and any(type(r.get(k)) is not bool for k in ("skills_ok","time_ok","access_ok","process")):
+            continue
+        if final and r.get("action") not in ("final","skip","manual"):
             continue
         out[vid]=r
     return {k:v for k,v in out.items() if v is not None}
@@ -288,4 +307,40 @@ def prescore(store,vs):
                     first["review"]=[r["a"],r["b"],r["auto"],r["block"]]
                     first["result"]="rescued" if choice else "checked_no"
                     TEXT_STATS["rescued"]+=int(choice)
+    return out
+
+
+def finalists(vs):
+    """Decide on descriptions, never fill a daily quota with weak roles."""
+    import shortlist
+    global _text_cursor
+    keys=list(dict.fromkeys(CONF["keys"].values()))[:5]
+    if not keys or len(vs)>8*len(keys):
+        raise ValueError("invalid batch")
+    out={}
+    pending=vs
+    for second in (False,True):
+        if not pending:
+            break
+        batches=[pending[i:i+8] for i in range(0,len(pending),8)]
+        pending=[]
+        with ThreadPoolExecutor(max_workers=len(keys)) as pool:
+            jobs=[(batch,pool.submit(_text_batch,batch,keys[(_text_cursor+i)%len(keys)],
+                                    recheck=second,final=True)) for i,batch in enumerate(batches)]
+            _text_cursor=(_text_cursor+len(batches))%len(keys)
+            for batch,job in jobs:
+                try:
+                    checks=job.result()
+                except (ValueError,TypeError,KeyError,AttributeError,OSError,subprocess.SubprocessError):
+                    continue
+                for v in batch:
+                    r=checks.get(v["id"])
+                    if r is None:
+                        continue
+                    stage=shortlist.route(v,r,second)
+                    v["_check2" if second else "_check1"]={k:x for k,x in r.items() if k not in ("evidence","i")}
+                    if stage=="uncertain":
+                        pending.append(v)
+                    else:
+                        out[v["id"]]=stage
     return out

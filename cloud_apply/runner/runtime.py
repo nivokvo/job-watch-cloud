@@ -91,7 +91,11 @@ def progress(db):
     counts=dict(db.execute("select stage,count(*) from jobs group by stage"))
     tracks=dict(db.execute("select json_extract(data,'$._track'), count(*) from jobs where score is not null and json_extract(data,'$._track') is not null group by 1"))
     STATUS.update(counts=counts,checked=time.time(),sent=a.read(a.STATE,{}).get("sent",0),gemini=dict(core.METRICS),text_gemini=dict(core.TEXT_STATS),tracks=tracks)
-    STATUS["fast_pending"]=db.execute("select count(*) from jobs where first>? and json_extract(data,'$._fast_until')>? and stage in ('gemini','full','details','prescore','gpt','ready')",(time.time()-970,time.time())).fetchone()[0]
+    STATUS["fast_pending"]=db.execute("select count(*) from jobs where first>? and json_extract(data,'$._fast_until')>? and stage in ('gemini','full','details','prescore','shortlist','gpt','ready')",(time.time()-970,time.time())).fetchone()[0]
+    STATUS["screen_counts"]=dict(db.execute("""select stage,count(*) from jobs
+        where json_extract(data,'$._check1') is not null group by stage"""))
+    STATUS["reconsidered"]=dict(db.execute("""select stage,count(*) from jobs
+        where json_extract(data,'$._prior_score') is not null group by stage"""))
     STATUS["scoring"]=dict(candidate.STATS)
     STATUS["middle_results"]=dict(db.execute("""select json_extract(data,'$._gemini.result'),count(*)
         from jobs where json_extract(data,'$._gemini.result') is not null group by 1"""))
@@ -167,6 +171,7 @@ def run(store):
                     (reason='age_or_demand' or (reason='fit' and score>=5 and
                     (json_extract(data,'$._gemini.a')>=7 or json_extract(data,'$._gemini.auto')>=80)))""")
                 flow.put(db,"verified_fit_v1",True)
+            flow.reconsider(db,state["attempts"])
     a.LIVE.write_text("applications-only")
     me=sys.modules[__name__]
     stop=threading.Event()
@@ -196,7 +201,7 @@ def run(store):
                         delay=900
                 stop.wait(max(3,delay-(time.monotonic()-start)))
     threads=[threading.Thread(target=task,args=(fn,period),daemon=True) for fn,period in
-             [(flow.search_tick,25),(flow.filter_tick,3),(flow.details,8),(flow.prescore,4),(flow.review,4),(flow.catalog_tick,90)]]
+             [(flow.search_tick,25),(flow.filter_tick,3),(flow.details,8),(flow.prescore,4),(flow.shortlist_tick,4),(flow.review,4),(flow.catalog_tick,90)]]
     for th in threads:
         th.start()
     start=time.monotonic()

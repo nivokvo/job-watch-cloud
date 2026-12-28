@@ -27,6 +27,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not pick.verdict(dict(v,verified_active=0),checked)[0]
     assert not pick.verdict(dict(v,resp=50),checked)[0]
     assert pick.verdict(dict(v,resp=50),dict(checked,score=8))[0]
+    flex=dict(v,resp=500,formats=["REMOTE"],desc="Гибкий график, частичная занятость")
+    assert pick.verdict(flex,checked)[0]
+    assert not pick.verdict(flex,dict(checked,reviewed_match=False))[0]
+    assert not pick.verdict(flex,dict(checked,score=6))[0]
     assert not pick.verdict(v,dict(checked,track="B",auto_pct=79))[0]
     assert pick.verdict(v,dict(checked,track="B",auto_pct=80))[0]
     assert not pick.verdict(v,dict(checked,score=6))[0]

@@ -32,6 +32,7 @@ jobs:
           python -B cloud_apply/runner/test_batch.py
           python -B cloud_apply/runner/test_middle.py
           python -B cloud_apply/runner/test_fit.py
+          python -B cloud_apply/runner/test_shortlist.py
           python -B cloud_apply/runner/test_priority.py
           python -B cloud_apply/runner/test_fallback.py
       - name: Install runtime

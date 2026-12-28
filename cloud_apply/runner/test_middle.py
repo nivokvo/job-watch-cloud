@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory() as tmp:
     with patch.object(core,"prescore",return_value={1:True,2:False}):
         assert flow.prescore(db,w)==2
     stages=dict(db.execute("select id,stage from jobs"))
-    assert stages[1]=="gpt" and stages[2]=="pre_no" and stages[0]=="prescore"
+    assert stages[1]=="shortlist" and stages[2]=="pre_no" and stages[0]=="prescore"
     assert db.execute("select count(*) from jobs where retry>0").fetchone()[0]==6
     uncertain=dict(strong,a=3,b=3,auto=50,block="none")
     hidden=dict(strong,a=1,b=7,auto=85,block="none")

@@ -31,10 +31,12 @@ def read_quota(env,command,folder):
                 proc.kill()
             timer.cancel()
 
-def remaining(env,command,folder):
+def remaining(env,command,folder,stats=None):
     try:
         windows=read_quota(env,command,folder) or []
     except (OSError,ValueError,TypeError,AttributeError,subprocess.SubprocessError):
         return None
+    if stats is not None:
+        stats["windows"]=[dict(minutes=m,used_pct=u,reset=t) for m,u,t in windows]
     used=[n for _,n,_ in windows if type(n) in (float,int) and 0<=n<=100]
     return 100-max(used) if used and len(used)==len(windows) else None
