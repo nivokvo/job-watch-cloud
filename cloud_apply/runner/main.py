@@ -53,7 +53,8 @@ def main():
         if os.environ.get("CHECK_ONLY") != "false":
             dry_run(store)
         else:
-            raise RuntimeError("Live not enabled")
+            import runtime
+            runtime.run(store)
 
 
 if __name__=="__main__":
