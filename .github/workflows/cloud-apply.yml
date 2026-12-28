@@ -31,14 +31,16 @@ jobs:
           python -B cloud_apply/runner/test_paging.py
           python -B cloud_apply/runner/test_batch.py
           python -B cloud_apply/runner/test_priority.py
+          python -B cloud_apply/runner/test_fallback.py
       - name: Install runtime
         run: |
           pip install -q patchright==1.61.2 cryptography==46.0.6
           python -m patchright install chromium > /dev/null
-          npm install -g --silent @earendil-works/pi-coding-agent@1.3.0
+          npm install -g --silent @earendil-works/pi-coding-agent@1.3.0 @openai/codex@0.178.0
       - name: Check or run applications
         env:
           ASTRA_STORE: ${{ secrets.ASTRA_STORE }}
+          JOB_CHATGPT_BACKUP: ${{ secrets.JOB_CHATGPT_BACKUP }}
           CHECK_ONLY: ${{ inputs.dry }}
           TZ: Europe/Minsk
         run: |

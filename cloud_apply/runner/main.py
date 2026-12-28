@@ -31,7 +31,7 @@ def dry_run(store):
         ("Profile", lambda: browser.check()),
         ("Search", lambda: "ready" if flow.search("BY",0)[0] else "empty"),
         ("Decision", lambda: "ready" if core.dec_gate([dict(id=1,name="Python Intern")]) else "empty"),
-        ("Astra", lambda: "ready" if candidate.evaluate([dict(name="Python Intern",desc="Remote, part time, 15 hours per week. Maintain Python scripts.")]) else "empty"),
+        ("Scoring", lambda: "ready" if candidate.ask(["id=0 Python Intern, remote, 15 hours per week"],candidate.CONF["SCORE_PROMPT"],candidate.RATING_SCHEMA)[0] else "empty"),
     ]:
         try:
             status=check()
@@ -47,9 +47,12 @@ def dry_run(store):
 def main():
     os.umask(0o077)
     store=Store(json.loads(os.environ.pop("ASTRA_STORE")))
+    import_auth=os.environ.pop("JOB_CHATGPT_BACKUP",None)
     with tempfile.TemporaryDirectory() as folder:
         os.chdir(folder)
         restore(store)
+        import candidate
+        candidate.BACKUP_AUTH=import_auth
         if os.environ.get("CHECK_ONLY") != "false":
             dry_run(store)
         else:

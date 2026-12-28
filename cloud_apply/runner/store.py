@@ -14,10 +14,10 @@ class Store:
             try:
                 req = urllib.request.Request(self.base + "/" + name, data=data, method=method,
                     headers={"User-Agent":"JobWatch-queue/1.0", "Authorization": self.access, "Content-Type":"application/octet-stream"})
-                with urllib.request.urlopen(req,timeout=45) as result:
+                with urllib.request.urlopen(req,timeout=75 if name=="score" else 45) as result:
                     return result.read()
             except OSError:
-                if i==2:
+                if i==2 or name=="score":
                     raise
                 time.sleep(2**i)
 

@@ -36,7 +36,14 @@ def brief(v):
             f"| обязанности: {(v.get('duty') or v.get('resp_text') or '')[:250]} | описание: {(v.get('desc') or '')[:1500]}")
 
 
-def score(vs):
+def score(vs, *, chatgpt=None):
+    if chatgpt is not None:
+        # Keep the original vacancy brief and batch correspondence. The scoring
+        # request has no letter fields. Only qualified rows reach the letter stage.
+        rows = chatgpt([brief(dict(v,id=i,manager="")) for i,v in enumerate(vs)])
+        if len(rows) != len(vs) or sorted(r.get("index") for r in rows) != list(range(len(vs))):
+            raise ValueError("incomplete scoring batch")
+        return {v["id"]: row for v,row in zip(vs, sorted(rows,key=lambda x:x["index"]))}
     system = open(os.path.join(ROOT, "rubric.md")).read() + FORMAT
     text = f"РЕЗЮМЕ:\n{open(os.path.join(ROOT, 'resume.md')).read()}\n\nВАКАНСИИ:\n" + "\n\n".join(map(brief, vs))
     raw = replier.claude(text, system, timeout=900)

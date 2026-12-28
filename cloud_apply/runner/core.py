@@ -56,14 +56,7 @@ def _decision_batch(vs, full, key):
         if full:
             questions[f"o{v['id']}"] = {"type":"noul","instructions":GATE_QO+line}
     body=json.dumps({"model":"gemini-decision-2","input":GATE_PROFILE,"questions":questions},ensure_ascii=False)
-    with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8") as header:
-        header.write(f"x-goog-api-key: {key}\n")
-        header.flush()
-        result=subprocess.run(["curl","-fsS","-m","35","-X","POST",
-            "https://generativelanguage.googleapis.com/v1beta/decisions",
-            "-H","@"+header.name,"-H","content-type: application/json","--data-binary","@-"],
-            input=body,capture_output=True,text=True,encoding="utf-8",timeout=42)
-    answers=json.loads(result.stdout).get("answers") or {}
+    answers=_request_decision(body,key)
     scores={k:float(v["noul"]) for k,v in answers.items() if k in questions}
     return {int(k[1:]): ({"fit":val,"office":scores.get("o"+k[1:])} if full else val)
             for k,val in scores.items() if k.startswith("v")}
@@ -118,3 +111,65 @@ def tg(text, quiet=True):
             return bool(json.loads(result.read()).get("ok"))
     except OSError:
         return False
+
+
+def _request_decision(body,key):
+    with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8") as header:
+        header.write(f"x-goog-api-key: {key}\n")
+        header.flush()
+        result=subprocess.run(["curl","-fsS","-m","35","-X","POST",
+            "https://generativelanguage.googleapis.com/v1beta/decisions",
+            "-H","@"+header.name,"-H","content-type: application/json","--data-binary","@-"],
+            input=body,capture_output=True,text=True,encoding="utf-8",timeout=42)
+    return json.loads(result.stdout).get("answers") or {}
+
+# jobwatch.prescore and core.dec_one: preserve the old 8-item screen,
+# 5-point cutoff and independent second opinion on borderline roles.
+PRE_MIN=5
+DEC_RESCUE=1.2
+
+
+def dec_one(v):
+    import run as legacy
+    keys=list(CONF["keys"].values())
+    text=CONF["DEC_PROFILE"]+"\n"+legacy.brief(v)
+    body=json.dumps(dict(model="gemini-decision-2",input=text,questions=CONF["DEC_Q"]),ensure_ascii=False)
+    res=_request_decision(body,keys[int(v["id"])%len(keys)])
+    a={k:float(x["score"] if x.get("type")=="score" else x["noul"]) for k,x in res.items()}
+    if not set(CONF["DEC_Q"]).issubset(a):
+        return None
+    blocked=any(a[k]>=0.8 for k in CONF["DEC_BLOCK"])
+    return a["fit"]>=DEC_RESCUE and not blocked
+
+
+def prescore(store,vs):
+    keep=("id","name","company","sal","exp","hours","req","resp_text","desc","formats","area")
+    payload=[{k:v.get(k) for k in keep} for v in vs]
+    for v in payload:
+        v["desc"]=(v.get("desc") or "")[:1500]
+    try:
+        raw=json.loads(store.request("score",json.dumps(payload,ensure_ascii=False).encode(),"POST"))
+        pre={int(k):x for k,x in raw.items() if isinstance(x,dict) and type(x.get("score")) in (float,int)}
+    except (ValueError,OSError,AttributeError,TypeError):
+        pre={}
+    out={}
+    second=[]
+    for v in vs:
+        result=pre.get(v["id"])
+        if result is None:
+            second.append(v)
+        elif result["score"]>=PRE_MIN:
+            out[v["id"]]=True
+        elif result["score"]>=3 and "блокер" not in str(result.get("why","")).lower():
+            second.append(v)
+        else:
+            out[v["id"]]=False
+    if second:
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            jobs=[(v["id"],pool.submit(dec_one,v)) for v in second]
+            for vid,job in jobs:
+                try:
+                    out[vid]=job.result()
+                except (ValueError,TypeError,KeyError,OSError,subprocess.SubprocessError):
+                    pass
+    return out

@@ -21,6 +21,7 @@ import pick
 
 DEC_S1, DEC_S2, DEC_OFFICE = 0.008, 0.008, 0.9
 AUTO_APPLY = True
+USE_PRESCORE = True
 GAP_MIN, GAP_MAX, APPLY_PER_DAY = 180, 480, 180
 SKIP_COMPANY = core.CONF["SKIP_COMPANY"]
 APPLIED, NEGOTIATIONS = "applied.jsonl", "negotiations.json"
@@ -79,7 +80,10 @@ def progress(db):
     counts=dict(db.execute("select stage,count(*) from jobs group by stage"))
     tracks=dict(db.execute("select json_extract(data,'$._track'), count(*) from jobs where score is not null and json_extract(data,'$._track') is not null group by 1"))
     STATUS.update(counts=counts,checked=time.time(),sent=a.read(a.STATE,{}).get("sent",0),gemini=dict(core.METRICS),tracks=tracks)
-    STATUS["fast_pending"]=db.execute("select count(*) from jobs where first>? and json_extract(data,'$._fast_until')>? and stage in ('gemini','full','details','gpt','ready')",(time.time()-970,time.time())).fetchone()[0]
+    STATUS["fast_pending"]=db.execute("select count(*) from jobs where first>? and json_extract(data,'$._fast_until')>? and stage in ('gemini','full','details','prescore','gpt','ready')",(time.time()-970,time.time())).fetchone()[0]
+    STATUS["scoring"]=dict(candidate.STATS)
+    with db:
+        flow.put(db,"preferred_retry",candidate.RETRY_AT)
     DB.put("health",json.dumps(STATUS).encode())
 
 
@@ -103,23 +107,26 @@ def run(store):
         return
     store.put("login",Path("login.json").read_bytes())
     original=candidate.pi_chatgpt
-    def score(data):
+    def score(*args,**kwargs):
         before=Path("pi/auth.json").read_bytes()
         try:
-            return original(data)
+            return original(*args,**kwargs)
         finally:
             after=Path("pi/auth.json").read_bytes()
             if before!=after:
                 store.put("oauth",after)
-    evaluate=candidate.evaluate
-    candidate.evaluate=lambda rows: evaluate(rows,model=score)
+    candidate.pi_chatgpt=score
     with flow.database() as db:
+        candidate.RETRY_AT=flow.get(db,"preferred_retry",0)
         with db:
             if not flow.get(db,"ab_reviewed"):
                 db.execute("""update jobs set stage='gpt',reason='',score=null
                               where (stage='gpt_no' and reason in ('fit','unverified') and score>=4)
                                 or stage='ready'""")
                 flow.put(db,"ab_reviewed",True)
+            if not flow.get(db,"restored_screen"):
+                db.execute("update jobs set stage='prescore' where stage='gpt'")
+                flow.put(db,"restored_screen",True)
     a.LIVE.write_text("applications-only")
     me=sys.modules[__name__]
     stop=threading.Event()
@@ -130,6 +137,10 @@ def run(store):
                 delay=period
                 try:
                     done=fn(db,me)
+                    if fn is flow.prescore:
+                        STATUS["prescored"]=STATUS.get("prescored",0)+done
+                    if fn is flow.review:
+                        STATUS.pop("waiting_model",None)
                     if fn is flow.details:
                         STATUS["processed"]=STATUS.get("processed",0)+done
                     STATUS[fn.__name__+"_seconds"]=round(time.monotonic()-start,2)
@@ -139,12 +150,13 @@ def run(store):
                     log("ошибка этапа",fn.__name__,type(exc).__name__+":"+str(getattr(exc,"errno",None))+":"+str(exc.__traceback__.tb_next.tb_lineno if exc.__traceback__.tb_next else 0))
                     delay=120
                     if isinstance(exc,candidate.SubscriptionUnavailable):
-                        delay=900
+                        delay=600
+                        STATUS["waiting_model"]=time.time()+delay
                     if isinstance(exc,RuntimeError) and str(exc).startswith("site "):
                         delay=900
                 stop.wait(max(3,delay-(time.monotonic()-start)))
     threads=[threading.Thread(target=task,args=(fn,period),daemon=True) for fn,period in
-             [(flow.search_tick,25),(flow.filter_tick,3),(flow.details,8),(flow.review,4),(flow.catalog_tick,90)]]
+             [(flow.search_tick,25),(flow.filter_tick,3),(flow.details,8),(flow.prescore,4),(flow.review,4),(flow.catalog_tick,90)]]
     for th in threads:
         th.start()
     start=time.monotonic()
@@ -156,8 +168,18 @@ def run(store):
                 now=time.monotonic()
                 if now-last_beat>45:
                     progress(db)
-                    healthy=all(time.time()-STATUS.get(k,0)<360 for k in ("BY","REMOTE","filter_tick","details","review","catalog_tick"))
-                    if not store.control(beat="healthy" if healthy else "starting").get("live"):
+                    # A quota wait must never terminate collection or other workers.
+                    healthy=all(time.time()-STATUS.get(k,0)<360 for k in ("BY","REMOTE","filter_tick","details","catalog_tick"))
+                    waiting=STATUS.get("waiting_model",0)>time.time() or time.time()-STATUS.get("review",STATUS["started"])>360
+                    if not healthy:
+                        beat="starting"
+                    elif waiting:
+                        beat="waiting_model"
+                    elif candidate.STATS.get("route")=="backup":
+                        beat="fallback"
+                    else:
+                        beat="healthy"
+                    if not store.control(beat=beat).get("live"):
                         return
                     last_beat=now
                     if now-start>540 and not healthy:
@@ -181,4 +203,4 @@ def run(store):
                 th.join(timeout=15)
             checkpoint(db)
             progress(db)
-            store.control(beat="healthy" if healthy else "retry",end=True)
+            store.control(beat=beat if healthy else "retry",end=True)

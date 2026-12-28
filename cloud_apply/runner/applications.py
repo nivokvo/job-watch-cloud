@@ -199,6 +199,7 @@ def submit(w, state, v, d):
         "letter": d["letter"],
         "score": d["score"],
         "by": candidate.ROUTE,
+        "generator": d.get("generator"),
         "ok": ok,
         "reason": reason,
         "label": result.get("label", ""),

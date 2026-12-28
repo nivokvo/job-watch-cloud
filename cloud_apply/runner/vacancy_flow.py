@@ -460,7 +460,31 @@ def full_gate(db, w):
                 move(db, r["id"], "full", "incomplete", retry=time.time() + 180)
                 continue
             stage = "gpt" if p >= w.DEC_S2 and o < w.DEC_OFFICE else "gemini_full_no"
+            if stage=="gpt" and getattr(w,"USE_PRESCORE",False) is True:
+                stage="prescore"
             move(db, r["id"], stage, p2=p, office=o)
+    return len(rows)
+
+
+def prescore(db,w):
+    rows=db.execute("""select id,data,p2 from jobs where stage='prescore' and retry<=?
+        order by coalesce(json_extract(data,'$._fast_until')>?,0) desc,p2 desc,checked limit 8""",
+        (time.time(),time.time())).fetchall()
+    if not rows:
+        return 0
+    vs=[json.loads(r["data"]) for r in rows]
+    pre=w.core.prescore(w.DB,vs)
+    with db:
+        for r in rows:
+            vid=r["id"]
+            decision=pre.get(vid)
+            if decision is None:
+                db.execute("update jobs set retry=? where id=? and stage='prescore'",(time.time()+120,vid))
+                continue
+            db.execute("update jobs set stage=?,retry=0,data=json_set(data,'$._screened',?) where id=? and stage='prescore' and data=?",
+                       ("gpt" if decision else "pre_no",time.time(),vid,r["data"]))
+    if not any(x is not None for x in pre.values()):
+        raise RuntimeError("no preliminary scores")
     return len(rows)
 
 
@@ -476,10 +500,11 @@ def review(db, w, model=None):
     history = db.execute(
         q + "seen=0 order by p2 desc,checked limit 6"
     ).fetchall()
-    take = min(len(recent), max(3, 6 - len(history)))
+    batch=5
+    take = min(len(recent), max(3, batch - len(history)))
     group = []
     with db:
-        for r in recent[:take] + history[: 6 - take]:
+        for r in recent[:take] + history[: batch - take]:
             v = json.loads(r["data"])
             if str(v["id"]) in ids or a.key(v) in names:
                 move(db, r["id"], "duplicate")
@@ -491,7 +516,13 @@ def review(db, w, model=None):
                 group.append(v)
     if not group:
         return 0
-    results = candidate.evaluate(group, model) if model else candidate.evaluate(group)
+    if (model is None and len(group)<batch and not any(a.is_new(v,now) for v in group)
+            and all(now-v.get("_screened",0)<90 for v in group)):
+        return 0
+    if model is not None:
+        results=candidate.evaluate(group,model)
+    else:
+        results=candidate.score_batch(group,w.pick)
     with db:
         for v, d in zip(group, results):
             stage = "gpt_no"
@@ -546,7 +577,7 @@ def send_next(db, w, state, reader=refresh):
         or not candidate.valid_letter(d["letter"], v)
         or d.get("model") != candidate.ROUTE
         or d["score"] != r["score"]
-        or d.get("generator") != candidate.MODEL
+        or d.get("generator") not in (candidate.MODEL,candidate.BACKUP)
     ):
         with db:
             move(db, r["id"], "manual", "policy")

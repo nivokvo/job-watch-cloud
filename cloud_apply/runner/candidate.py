@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 CONF=json.loads(Path("private.json").read_text())
 import shutil
+import time
 FACTS=CONF["FACTS"]
 RESUMES=CONF["RESUMES"]
 SCHEDULE=CONF["SCHEDULE"]
@@ -141,7 +142,18 @@ class SubscriptionUnavailable(RuntimeError):
     """Нет подписки или квоты Pi. Другой аккаунт автоматически не подключаем."""
 
 
-def pi_chatgpt(data):
+BACKUP = "gpt-6.2-sol"
+STATS = {}
+RETRY_AT = 0
+BACKUP_AUTH = None
+RATING_FIELDS = {k:v for k,v in FIELDS.items() if k not in ("task","fact","quote","resume")}
+RATING_SCHEMA = {"type":"object","properties":{"rows":{"type":"array","items":{
+    "type":"object","properties":{k:{"type":v} for k,v in RATING_FIELDS.items()},
+    "additionalProperties":False,"required":list(RATING_FIELDS)}}},
+    "additionalProperties":False,"required":["rows"]}
+
+
+def pi_chatgpt(data, system=None, schema=None):
     env = {k: os.environ[k] for k in ("HOME", "USER", "LANG", "TMPDIR") if k in os.environ}
     env["PATH"] = os.environ["PATH"]
     env["PI_CODING_AGENT_DIR"] = str(Path.cwd() / "pi")
@@ -183,13 +195,13 @@ def pi_chatgpt(data):
             "--no-context-files",
             "--no-approve",
             "--thinking",
-            "low",
+            "off",
             "--system-prompt",
-            PROMPT
+            (system or PROMPT)
             + "\nОтвет — только JSON, без разметки. Точная JSON Schema: "
-            + json.dumps(SCHEMA),
+            + json.dumps(schema or SCHEMA),
         ]
-        payload = {
+        payload = data if system else {
             "facts": FACTS,
             "topics": {key: [v[0], v[2]] for key, v in TOPICS.items()},
             "resumes": RESUMES,
@@ -206,7 +218,8 @@ def pi_chatgpt(data):
             check=False,
         )
         if run.returncode:
-            raise SubscriptionUnavailable("Pi unavailable")
+            err=str(run.stderr or "").lower()
+            raise SubscriptionUnavailable("limit" if "usage limit" in err else "Pi unavailable")
         result = json.loads(run.stdout.strip())
         if (
             not isinstance(result, dict)
@@ -215,6 +228,98 @@ def pi_chatgpt(data):
         ):
             raise ValueError("Pi schema mismatch")
         return result["rows"]
+
+
+def sol(data,system,schema):
+    if not BACKUP_AUTH:
+        raise SubscriptionUnavailable("Backup unavailable")
+    with tempfile.TemporaryDirectory() as tmp:
+        base=Path(tmp)
+        home=base/"config"
+        home.mkdir(mode=0o700)
+        auth=home/"auth.json"
+        auth.write_text(BACKUP_AUTH)
+        auth.chmod(0o600)
+        guide=base/"instructions"
+        guide.write_text(system)
+        shape=base/"schema.json"
+        shape.write_text(json.dumps(schema))
+        output=base/"output.json"
+        env={"PATH":os.environ["PATH"],"HOME":tmp,"CODEX_HOME":str(home),"LANG":"C.UTF-8"}
+        args=[shutil.which("codex"),"exec","--model",BACKUP,"--ignore-user-config","--ignore-rules",
+              "--disable","shell_tool","--disable","unified_exec","--ephemeral","--skip-git-repo-check",
+              "--sandbox","read-only","--json","-c",'model_reasoning_effort="low"',"-c",'web_search="disabled"',
+              "-c","model_instructions_file="+json.dumps(str(guide)),
+              "--output-schema",str(shape),"-o",str(output),"-"]
+        result=subprocess.run(args,cwd=tmp,env=env,input=json.dumps(data,ensure_ascii=False,separators=(",",":")),
+                              capture_output=True,text=True,timeout=140)
+        if result.returncode or not output.is_file():
+            raise SubscriptionUnavailable("Backup unavailable")
+        for line in result.stdout.splitlines():
+            try:
+                usage=json.loads(line).get("usage") or {}
+            except ValueError:
+                continue
+            for k in ("input_tokens","cached_input_tokens","output_tokens","reasoning_output_tokens"):
+                STATS[k]=STATS.get(k,0)+int(usage.get(k,0))
+        return json.loads(output.read_text())["rows"]
+
+
+def ask(data,system,schema):
+    global RETRY_AT
+    if time.time() >= RETRY_AT:
+        try:
+            rows=pi_chatgpt(data,system,schema)
+            RETRY_AT=0
+            STATS["preferred"]=STATS.get("preferred",0)+1
+            STATS["route"]="preferred"
+            return rows,MODEL
+        except (SubscriptionUnavailable,ValueError,OSError,subprocess.SubprocessError) as exc:
+            RETRY_AT=time.time()+(1800 if str(exc)=="limit" else 600)
+            STATS["preferred_retry"]=RETRY_AT
+    rows=sol(data,system,schema)
+    STATS["backup"]=STATS.get("backup",0)+1
+    STATS["route"]="backup"
+    return rows,BACKUP
+
+
+def score_batch(vs, pick):
+    import run as legacy
+    def score(briefs):
+        rows,_=ask(briefs,CONF["SCORE_PROMPT"],RATING_SCHEMA)
+        return rows
+    ratings=legacy.score(vs,chatgpt=score)
+    results=[]
+    chosen=[]
+    for i,v in enumerate(vs):
+        row=ratings[v["id"]]
+        sc=row["score"]
+        auto=row["auto_pct"]
+        if type(sc) is not int or not 0<=sc<=10 or type(auto) is not int or not 0<=auto<=100:
+            raise ValueError("invalid score")
+        track=row["track"]
+        ok=track=="A" or (track=="B" and auto>=80)
+        reason="fit"
+        if ok and sc>=6 and row["compatible"] is True and row["needs_manual"] is False:
+            if pick.verdict(v,row)[0]:
+                chosen.append(i)
+            else:
+                reason="age_or_demand"
+        results.append(dict(score=sc,track=track if ok else "skip",auto_pct=auto,reason=reason))
+    if chosen:
+        narrow=[vs[i] for i in chosen]
+        def compose(data):
+            payload=dict(facts=FACTS,topics={k:[v[0],v[2]] for k,v in TOPICS.items()},resumes=RESUMES,vacancies=data)
+            rows,source=ask(payload,PROMPT,SCHEMA)
+            STATS["letters"]=STATS.get("letters",0)+len(data)
+            compose.source=source
+            return rows
+        drafts=evaluate(narrow,compose)
+        for i,d in zip(chosen,drafts):
+            d["generator"]=compose.source
+            d["score"]=min(d["score"],results[i]["score"])
+            results[i]=d
+    return results
 
 
 def evaluate(vs, model=pi_chatgpt):
