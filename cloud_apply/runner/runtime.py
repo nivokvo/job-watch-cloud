@@ -136,14 +136,14 @@ def run(store):
         th.start()
     start=time.monotonic()
     healthy=False
-    last_beat=last_copy=0
+    last_beat=last_copy=float("-inf")
     with flow.database() as db:
         try:
             while time.monotonic()-start<32*60:
                 now=time.monotonic()
                 if now-last_beat>45:
                     progress(db)
-                    healthy=all(time.time()-STATUS.get(k,0)<360 for k in ("BY","REMOTE","filter_tick","details","review"))
+                    healthy=all(time.time()-STATUS.get(k,0)<360 for k in ("BY","REMOTE","filter_tick","details","review","catalog_tick"))
                     if not store.control(beat="healthy" if healthy else "starting").get("live"):
                         return
                     last_beat=now

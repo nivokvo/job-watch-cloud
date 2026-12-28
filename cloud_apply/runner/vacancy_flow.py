@@ -230,7 +230,7 @@ def search(src, page):
     ]
     if int(result["criteria"]["page"]) != page:
         raise ValueError("unexpected page")
-    nxt = result["paging"].get("next", {})
+    nxt = (result.get("paging") or {}).get("next") or {}
     rows = [core.norm(v) for v in result["vacancies"]]
     return (
         rows,
@@ -726,7 +726,7 @@ def catalog(db, src, load=public):
         raise ValueError("unconfirmed catalog scope")
     rows = [core.norm(v) for v in result["vacancies"]]
     total = int(result["totalResults"])
-    nxt = result["paging"].get("next", {})
+    nxt = (result.get("paging") or {}).get("next") or {}
     more = nxt.get("page") == page + 1 and not nxt.get("disabled", False)
     state["received"] += len(rows)
     children = []

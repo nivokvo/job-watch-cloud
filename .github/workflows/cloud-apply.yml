@@ -26,6 +26,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+      - name: Test small categories
+        run: python -B cloud_apply/runner/test_paging.py
       - name: Install runtime
         run: |
           pip install -q patchright==1.61.2 cryptography==46.0.6
