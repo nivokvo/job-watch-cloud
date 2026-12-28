@@ -18,3 +18,14 @@ with tempfile.TemporaryDirectory() as tmp:
         with patch("time.time",return_value=c.RETRY_AT+1):
             assert c.ask([], "test", {})==(["ready"],c.MODEL)
         assert c.RETRY_AT==0 and backup.call_count==2
+    import quota
+    for used,protected in ((6,False),(79,False),(80,True),(96,True),(None,True)):
+        with patch.object(quota,"read_quota",return_value=[(10080,used,None)]):
+            try:
+                c.check_backup_quota({},tmp)
+            except c.SubscriptionUnavailable:
+                assert protected
+            else:
+                assert not protected
+    with patch.object(quota,"read_quota",return_value=[(300,85,None),(10080,6,None)]):
+        assert quota.remaining({},None,tmp)==15

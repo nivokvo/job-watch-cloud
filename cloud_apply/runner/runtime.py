@@ -27,6 +27,8 @@ SKIP_COMPANY = core.CONF["SKIP_COMPANY"]
 APPLIED, NEGOTIATIONS = "applied.jsonl", "negotiations.json"
 FILES = ["applications.json", APPLIED, NEGOTIATIONS, "rejected.json"]
 STATUS = {}
+USAGE_BASE={}
+COUNTERS=("backup","preferred","input_tokens","cached_input_tokens","output_tokens","reasoning_output_tokens","letters")
 DB = None
 
 
@@ -68,7 +70,16 @@ def run_apply(v,d,path):
         return {"ok":False,"reason":"unconfirmed"}
 
 
+def write_usage(db):
+    counters={k:USAGE_BASE.get(k,0)+candidate.STATS.get(k,0) for k in COUNTERS}
+    STATUS["usage_total"]=counters
+    with db:
+        flow.put(db,"accounting",counters)
+        flow.put(db,"preferred_retry",candidate.RETRY_AT)
+
+
 def checkpoint(db):
+    write_usage(db)
     with sqlite3.connect(":memory:") as copy:
         db.backup(copy)
         DB.put("queue",gzip.compress(copy.serialize(),compresslevel=3))
@@ -82,8 +93,13 @@ def progress(db):
     STATUS.update(counts=counts,checked=time.time(),sent=a.read(a.STATE,{}).get("sent",0),gemini=dict(core.METRICS),tracks=tracks)
     STATUS["fast_pending"]=db.execute("select count(*) from jobs where first>? and json_extract(data,'$._fast_until')>? and stage in ('gemini','full','details','prescore','gpt','ready')",(time.time()-970,time.time())).fetchone()[0]
     STATUS["scoring"]=dict(candidate.STATS)
-    with db:
-        flow.put(db,"preferred_retry",candidate.RETRY_AT)
+    write_usage(db)
+    if candidate.STATS.get("reserve") and time.time()-flow.get(db,"reserve_note",0)>86400:
+        msg=("Сохранил последние 20% лимита основного аккаунта." if candidate.STATS["reserve"]=="protected"
+             else "Не удалось проверить остаток лимита основного аккаунта.")
+        if core.tg(msg+" Резервная оценка на паузе, поиск продолжается."):
+            with db:
+                flow.put(db,"reserve_note",time.time())
     DB.put("health",json.dumps(STATUS).encode())
 
 
@@ -118,6 +134,13 @@ def run(store):
     candidate.pi_chatgpt=score
     with flow.database() as db:
         candidate.RETRY_AT=flow.get(db,"preferred_retry",0)
+        previous=flow.get(db,"accounting")
+        if previous is None:
+            try:
+                previous=json.loads(store.get("health")).get("scoring",{})
+            except (OSError,ValueError):
+                previous={}
+        USAGE_BASE.update({k:previous.get(k,0) for k in COUNTERS})
         with db:
             if not flow.get(db,"ab_reviewed"):
                 db.execute("""update jobs set stage='gpt',reason='',score=null

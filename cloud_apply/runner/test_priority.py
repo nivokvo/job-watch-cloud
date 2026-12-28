@@ -61,3 +61,26 @@ with tempfile.TemporaryDirectory() as tmp:
     db.close()
     assert c.decision({},dict(score=10,track="B",auto_pct=79))["reason"]=="automation"
     assert c.decision({},dict(score=10,track="skip",auto_pct=98))["reason"]=="fit"
+    # Archive waits for a full batch or five minutes. A new job never does.
+    db=flow.database(":memory:")
+    def add(i,minutes):
+        v=example(i,minutes)
+        flow.ingest(db,[v],"BY")
+        data=json.loads(db.execute("select data from jobs where id=?",(i,)).fetchone()[0])
+        data.update(_screened=time.time(),desc=v["desc"],found_at=time.time())
+        flow.move(db,i,"gpt",checked=time.time(),data=json.dumps(data))
+    def scores(group, pick):
+        return [dict(reason="fit",score=2) for _ in group]
+    w.log=lambda *args:None
+    with patch.object(a,"prior",return_value=(set(),[],set())),patch.object(c,"score_batch",side_effect=scores):
+        for i in range(1,15):
+            add(i,60)
+        assert flow.review(db,w)==0
+        add(15,60)
+        assert flow.review(db,w)==15
+        add(16,60)
+        with patch("time.time",return_value=time.time()+301):
+            assert flow.review(db,w)==1
+        add(17,1)
+        assert flow.review(db,w)==1
+    db.close()

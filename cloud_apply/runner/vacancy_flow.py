@@ -496,12 +496,12 @@ def review(db, w, model=None):
     now = time.time()
     ids, names, letters = a.prior(w)
     q = "select id,data,checked from jobs where stage='gpt' and "
-    recent = db.execute(q + "seen>0 order by json_extract(data,'$._fast_until') desc,p2 desc,checked limit 6").fetchall()
-    history = db.execute(
-        q + "seen=0 order by p2 desc,checked limit 6"
-    ).fetchall()
-    batch=5
-    take = min(len(recent), max(3, batch - len(history)))
+    recent = db.execute(q + "seen>0 order by coalesce(json_extract(data,'$._fast_until')>?,0) desc,p2 desc,checked limit 15",(now,)).fetchall()
+    history = db.execute(q+"seen=0 order by p2 desc,checked limit 15").fetchall()
+    # Full briefs are unchanged. Batch older roles; never wait on a new one.
+    urgent=sum(a.is_new(json.loads(r["data"]),now) for r in recent)
+    batch=15
+    take = min(len(recent), max(urgent,8,batch-len(history)))
     group = []
     with db:
         for r in recent[:take] + history[: batch - take]:
@@ -517,7 +517,7 @@ def review(db, w, model=None):
     if not group:
         return 0
     if (model is None and len(group)<batch and not any(a.is_new(v,now) for v in group)
-            and all(now-v.get("_screened",0)<90 for v in group)):
+            and all(now-v.get("_screened",0)<300 for v in group)):
         return 0
     if model is not None:
         results=candidate.evaluate(group,model)

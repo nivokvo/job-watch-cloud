@@ -230,6 +230,19 @@ def pi_chatgpt(data, system=None, schema=None):
         return result["rows"]
 
 
+RESERVE_PERCENT=20
+
+
+def check_backup_quota(env,folder):
+    from quota import remaining
+    left=remaining(env,shutil.which("codex"),folder)
+    STATS["remaining_pct"]=left
+    if left is None or left<=RESERVE_PERCENT:
+        STATS["reserve"]="unknown" if left is None else "protected"
+        raise SubscriptionUnavailable("Protected personal quota")
+    STATS.pop("reserve",None)
+
+
 def sol(data,system,schema):
     if not BACKUP_AUTH:
         raise SubscriptionUnavailable("Backup unavailable")
@@ -246,6 +259,7 @@ def sol(data,system,schema):
         shape.write_text(json.dumps(schema))
         output=base/"output.json"
         env={"PATH":os.environ["PATH"],"HOME":tmp,"CODEX_HOME":str(home),"LANG":"C.UTF-8"}
+        check_backup_quota(env,tmp)
         args=[shutil.which("codex"),"exec","--model",BACKUP,"--ignore-user-config","--ignore-rules",
               "--disable","shell_tool","--disable","unified_exec","--ephemeral","--skip-git-repo-check",
               "--sandbox","read-only","--json","-c",'model_reasoning_effort="low"',"-c",'web_search="disabled"',
