@@ -41,6 +41,7 @@ def vac_line(v):
 def log(*args):
     if args[0]=="ошибка этапа":
         STATUS["error"]=[args[1],args[2],time.time()]
+        STATUS["error_"+args[1]]=[args[2], time.time()]
     if args[0]==candidate.ROUTE:
         STATUS["evaluations"]=STATUS.get("evaluations",0)+1
     if args[0]=="Decision":
@@ -123,7 +124,7 @@ def run(store):
                     STATUS[fn.__name__]=time.time()
                 except Exception as exc:
                     db.rollback()
-                    log("ошибка этапа",fn.__name__,type(exc).__name__)
+                    log("ошибка этапа",fn.__name__,type(exc).__name__+":"+str(getattr(exc,"errno",None))+":"+str(exc.__traceback__.tb_next.tb_lineno if exc.__traceback__.tb_next else 0))
                     delay=120
                     if isinstance(exc,candidate.SubscriptionUnavailable):
                         delay=900

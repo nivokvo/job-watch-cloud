@@ -1,4 +1,4 @@
-import re, json, html, subprocess, time, os
+import re, json, html, subprocess, time, os, tempfile
 import json
 from pathlib import Path
 CONF=json.loads(Path("private.json").read_text())
@@ -50,14 +50,20 @@ def dec_gate(vs, full=False):
         qs = {f"v{v['id']}": {"type": "noul", "instructions": (GATE_Q2 if full else GATE_Q1) + _gate_line(v, full)} for v in vs[i:i + step]}
         if full:
             qs.update({f"o{v['id']}": {"type": "noul", "instructions": GATE_QO + _gate_line(v, full)} for v in vs[i:i + step]})
-        body = json.dumps({"model": "gemini-decision-2", "input": GATE_PROFILE, "questions": qs})
+        body = json.dumps({"model": "gemini-decision-2", "input": GATE_PROFILE, "questions": qs},ensure_ascii=False)
         err = ""
         for n in range(len(keys) * 2):
             key = keys[(_gate_key[0] + n) % len(keys)]
-            r = subprocess.run(["curl", "-sS", "-m", "120", "-X", "POST",
-                                "https://generativelanguage.googleapis.com/v1beta/decisions", "-H", "@-",
-                                "-H", "content-type: application/json", "--data-binary", body],
-                               input=f"x-goog-api-key: {key}", capture_output=True, text=True, timeout=150)
+            # Large batches exceed the Linux per-argument size. Both credentials
+            # and payload stay out of process arguments.
+            with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8") as header:
+                header.write(f"x-goog-api-key: {key}\n")
+                header.flush()
+                r = subprocess.run(["curl", "-sS", "-m", "120", "-X", "POST",
+                                    "https://generativelanguage.googleapis.com/v1beta/decisions",
+                                    "-H", "@"+header.name, "-H", "content-type: application/json",
+                                    "--data-binary", "@-"], input=body, capture_output=True,
+                                   text=True, encoding="utf-8", timeout=150)
             try:
                 res = json.loads(r.stdout or "{}")
             except ValueError:
