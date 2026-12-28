@@ -40,47 +40,72 @@ def _gate_line(v, full):
     return head + snip[:300]
 
 
-def dec_gate(vs, full=False):
-    """По названию и сниппету: {id: вероятность «подходит»}. По описанию (full=True): {id: {"fit": .., "office": ..}},
-    office = вероятность «удалённо нельзя». Все ключи упали = исключение."""
-    env = dict(l.split("=", 1) for l in open(DEC_KEYS).read().splitlines() if "=" in l and not l.startswith("#"))
-    keys = [env[k].strip().strip("\"'") for k in sorted(env, key=lambda k: (len(k), k)) if re.fullmatch(r"GEMINI_API_KEY(_\d+)?", k) and env[k].strip()]
-    out, step = {}, 20 if full else 100
-    for i in range(0, len(vs), step):
-        qs = {f"v{v['id']}": {"type": "noul", "instructions": (GATE_Q2 if full else GATE_Q1) + _gate_line(v, full)} for v in vs[i:i + step]}
+from concurrent.futures import ThreadPoolExecutor
+import math
+
+_cursor = 0
+METRICS = {"parallel":0, "requests":0, "successes":0, "keys_used":0}
+_successful = set()
+
+
+def _decision_batch(vs, full, key):
+    questions = {}
+    for v in vs:
+        line = _gate_line(v, full)
+        questions[f"v{v['id']}"] = {"type":"noul", "instructions":(GATE_Q2 if full else GATE_Q1)+line}
         if full:
-            qs.update({f"o{v['id']}": {"type": "noul", "instructions": GATE_QO + _gate_line(v, full)} for v in vs[i:i + step]})
-        body = json.dumps({"model": "gemini-decision-2", "input": GATE_PROFILE, "questions": qs},ensure_ascii=False)
-        err = ""
-        for n in range(len(keys) * 2):
-            key = keys[(_gate_key[0] + n) % len(keys)]
-            # Large batches exceed the Linux per-argument size. Both credentials
-            # and payload stay out of process arguments.
-            with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8") as header:
-                header.write(f"x-goog-api-key: {key}\n")
-                header.flush()
-                r = subprocess.run(["curl", "-sS", "-m", "120", "-X", "POST",
-                                    "https://generativelanguage.googleapis.com/v1beta/decisions",
-                                    "-H", "@"+header.name, "-H", "content-type: application/json",
-                                    "--data-binary", "@-"], input=body, capture_output=True,
-                                   text=True, encoding="utf-8", timeout=150)
-            try:
-                res = json.loads(r.stdout or "{}")
-            except ValueError:
-                res = {}
-            if res.get("answers"):
-                _gate_key[0] = (_gate_key[0] + n + 1) % len(keys)
-                a = {k: float(x["noul"]) for k, x in res["answers"].items()}
-                out.update({int(k[1:]): ({"fit": x, "office": a.get("o" + k[1:])} if full else x) for k, x in a.items() if k[0] == "v"})
-                break
-            err = "no valid answers"
-            time.sleep(2 if n < len(keys) - 1 else 20)
-        else:
-            raise RuntimeError("decision: " + err)
+            questions[f"o{v['id']}"] = {"type":"noul","instructions":GATE_QO+line}
+    body=json.dumps({"model":"gemini-decision-2","input":GATE_PROFILE,"questions":questions},ensure_ascii=False)
+    with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8") as header:
+        header.write(f"x-goog-api-key: {key}\n")
+        header.flush()
+        result=subprocess.run(["curl","-fsS","-m","35","-X","POST",
+            "https://generativelanguage.googleapis.com/v1beta/decisions",
+            "-H","@"+header.name,"-H","content-type: application/json","--data-binary","@-"],
+            input=body,capture_output=True,text=True,encoding="utf-8",timeout=42)
+    answers=json.loads(result.stdout).get("answers") or {}
+    scores={k:float(v["noul"]) for k,v in answers.items() if k in questions}
+    return {int(k[1:]): ({"fit":val,"office":scores.get("o"+k[1:])} if full else val)
+            for k,val in scores.items() if k.startswith("v")}
+
+
+def dec_gate(vs, full=False):
+    """Split bursts across independent keys. No repeated requests for a failed batch."""
+    global _cursor
+    if not vs:
+        return {}
+    with open(DEC_KEYS) as source:
+        env=dict(line.strip().split("=",1) for line in source if "=" in line and not line.startswith("#"))
+    keys=list(dict.fromkeys(env[k].strip() for k in sorted(env) if re.fullmatch(r"GEMINI_API_KEY(_\d+)?",k) and env[k].strip()))[:5]
+    if not keys:
+        raise RuntimeError("no screening credentials")
+    cap=20 if full else 100
+    out={}
+    for offset in range(0,len(vs),cap*len(keys)):
+        wave=vs[offset:offset+cap*len(keys)]
+        width=min(len(keys),math.ceil(len(wave)/(8 if full else 20)))
+        METRICS["parallel"]=max(METRICS["parallel"],width)
+        with ThreadPoolExecutor(max_workers=width) as pool:
+            jobs=[]
+            for n in range(width):
+                slot=(_cursor+n)%len(keys)
+                jobs.append((slot,pool.submit(_decision_batch,wave[n::width],full,keys[slot])))
+            _cursor=(_cursor+width)%len(keys)
+            METRICS["requests"]+=width
+            for slot,future in jobs:
+                try:
+                    scores=future.result()
+                except (ValueError,TypeError,KeyError,OSError,subprocess.SubprocessError):
+                    continue
+                if scores:
+                    out.update(scores)
+                    _successful.add(slot)
+                    METRICS["successes"]+=1
+                    METRICS["keys_used"]=len(_successful)
+    if not out:
+        raise RuntimeError("no screening response")
     return out
 
-
-_gate_key = [0]
 
 def tg(text, quiet=True):
     import urllib.request

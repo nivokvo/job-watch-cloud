@@ -77,7 +77,9 @@ def checkpoint(db):
 
 def progress(db):
     counts=dict(db.execute("select stage,count(*) from jobs group by stage"))
-    STATUS.update(counts=counts,checked=time.time(),sent=a.read(a.STATE,{}).get("sent",0))
+    tracks=dict(db.execute("select json_extract(data,'$._track'), count(*) from jobs where score is not null and json_extract(data,'$._track') is not null group by 1"))
+    STATUS.update(counts=counts,checked=time.time(),sent=a.read(a.STATE,{}).get("sent",0),gemini=dict(core.METRICS),tracks=tracks)
+    STATUS["fast_pending"]=db.execute("select count(*) from jobs where first>? and json_extract(data,'$._fast_until')>? and stage in ('gemini','full','details','gpt','ready')",(time.time()-970,time.time())).fetchone()[0]
     DB.put("health",json.dumps(STATUS).encode())
 
 
@@ -97,7 +99,7 @@ def run(store):
         STATUS.update(profile=status)
         store.put("health",json.dumps(STATUS).encode())
         store.control(beat="blocked")
-        core.tg("Облачные отклики остановлены. Площадка не подтвердила вход.")
+        core.tg("На rabota.by появилась капча. Отправка приостановлена, очередь сохранена." if status=="captcha" else "Облачные отклики остановлены. Площадка не подтвердила вход.")
         return
     store.put("login",Path("login.json").read_bytes())
     original=candidate.pi_chatgpt
@@ -111,6 +113,13 @@ def run(store):
                 store.put("oauth",after)
     evaluate=candidate.evaluate
     candidate.evaluate=lambda rows: evaluate(rows,model=score)
+    with flow.database() as db:
+        with db:
+            if not flow.get(db,"ab_reviewed"):
+                db.execute("""update jobs set stage='gpt',reason='',score=null
+                              where (stage='gpt_no' and reason in ('fit','unverified') and score>=4)
+                                or stage='ready'""")
+                flow.put(db,"ab_reviewed",True)
     a.LIVE.write_text("applications-only")
     me=sys.modules[__name__]
     stop=threading.Event()
@@ -120,7 +129,10 @@ def run(store):
                 start=time.monotonic()
                 delay=period
                 try:
-                    fn(db,me)
+                    done=fn(db,me)
+                    if fn is flow.details:
+                        STATUS["processed"]=STATUS.get("processed",0)+done
+                    STATUS[fn.__name__+"_seconds"]=round(time.monotonic()-start,2)
                     STATUS[fn.__name__]=time.time()
                 except Exception as exc:
                     db.rollback()
@@ -132,7 +144,7 @@ def run(store):
                         delay=900
                 stop.wait(max(3,delay-(time.monotonic()-start)))
     threads=[threading.Thread(target=task,args=(fn,period),daemon=True) for fn,period in
-             [(flow.search_tick,75),(flow.filter_tick,12),(flow.details,45),(flow.review,25),(flow.catalog_tick,90)]]
+             [(flow.search_tick,25),(flow.filter_tick,3),(flow.details,8),(flow.review,4),(flow.catalog_tick,90)]]
     for th in threads:
         th.start()
     start=time.monotonic()
@@ -162,7 +174,7 @@ def run(store):
                 if now-last_copy>240:
                     checkpoint(db)
                     last_copy=now
-                time.sleep(10)
+                time.sleep(2)
         finally:
             stop.set()
             for th in threads:

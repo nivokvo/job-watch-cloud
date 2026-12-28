@@ -114,7 +114,12 @@ def notice(w, state, reason, body):
         save(STATE, state)
 
 
-def next_allowed(w, state):
+from timing import is_new
+
+
+def next_allowed(w, state, v=None):
+    if is_new(v,time.time()):
+        return state.get("next_fresh",0)
     last = max(state["attempts"].values(), default=0)
     if not last:
         return 0
@@ -134,7 +139,7 @@ def submit(w, state, v, d):
         or d.get("model") != candidate.ROUTE
         or vid in state["attempts"]
         or not eligible(v, time.time())
-        or time.time() < next_allowed(w, state)
+        or time.time() < next_allowed(w, state, v)
         or not candidate.valid_letter(d["letter"], v)
         or d["resume"] not in candidate.RESUMES
     ):
@@ -145,7 +150,11 @@ def submit(w, state, v, d):
     path = ROOT / f"letter-{vid}.txt"
     path.write_text(d["letter"])
     # Записываем попытку до внешнего действия. Не повторяем отправку при неопределённом исходе.
-    state["attempts"][vid] = time.time()
+    started = time.time()
+    urgent = is_new(v,started)
+    state["attempts"][vid] = started
+    if urgent:
+        state["next_fresh"] = started + 120
     state["paused"] = "unconfirmed"
     next_allowed(w, state)
     result = w.run_apply(v, d, str(path))
@@ -172,7 +181,15 @@ def submit(w, state, v, d):
     ):
         reason = "" if ok else "unconfirmed"
     now = dt.datetime.now()
+    # Keep the interval from the browser result, including across restarts.
+    if urgent:
+        state["next_fresh"] = now.timestamp()+120
+    state["next_apply"] += max(0,now.timestamp()-started)
     row = {
+        "track":d.get("track"),
+        "auto_pct":d.get("auto_pct"),
+        "fresh":urgent,
+        "queue_seconds":round(started-v.get("_discovered",started)),
         "id": v["id"],
         "name": v["name"],
         "company": v["company"],
@@ -211,7 +228,9 @@ def submit(w, state, v, d):
     save(STATE, state)
     if state["paused"]:
         notice(
-            w, state, "pause", "Автоотклики на паузе. Нужна проверка входа или результата отправки."
+            w, state, "pause",
+            "На rabota.by появилась капча. Отправка приостановлена, очередь сохранена."
+            if state["paused"]=="captcha" else "Автоотклики на паузе. Нужна проверка входа или результата отправки."
         )
     elif ok:
         notice(

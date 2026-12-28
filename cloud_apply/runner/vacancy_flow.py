@@ -60,6 +60,7 @@ def put(db, k, v):
 
 
 def ingest(db, rows, source):
+    from timing import fresh_deadline
     now = time.time()
     n = 0
     for v in rows:
@@ -70,6 +71,10 @@ def ingest(db, rows, source):
         if source == "pending" and v.get("desc"):
             data["req"] = v["desc"][:300]
         fresh = source in SOURCES
+        if fresh:
+            until=fresh_deadline(data.get("pub"),now)
+            if until:
+                data.update(_fast_until=until,_discovered=now)
         payload = json.dumps(data, ensure_ascii=False)
         row = db.execute(
             "insert or ignore into jobs(id,source,data,stage,first,seen,in_by,in_remote) values(?,?,?,'gemini',?,?,?,?)",
@@ -90,6 +95,9 @@ def ingest(db, rows, source):
                 "select data,stage,seen from jobs where id=?", (data["id"],)
             ).fetchone()
             prev = json.loads(old["data"])
+            if prev.get("_discovered") and "_discovered" in data and prev.get("pub")==data.get("pub"):
+                data["_discovered"]=prev["_discovered"]
+                payload=json.dumps(data,ensure_ascii=False)
             changed = (data.get("pub") or "") > (prev.get("pub") or "") or data["name"] != prev[
                 "name"
             ]
@@ -152,7 +160,7 @@ def gate(db, decide, threshold, limit=100, source=None):
         sql += " and source=?"
         args.append(source)
     rows = db.execute(
-        sql + " order by seen>0 desc,source='pending' desc,first limit ?", [*args, limit]
+        sql + " order by json_extract(data,'$._fast_until') desc,seen>0 desc,source='pending' desc,first limit ?", [*args, limit]
     ).fetchall()
     if not rows:
         return 0
@@ -345,12 +353,12 @@ def move(db, vid, stage, reason="", **values):
     )
 
 
-def details(db, w, limit=12, delay=time.sleep, reader=refresh):
+def details(db, w, limit=4, delay=time.sleep, reader=refresh):
     # Свежие и пропущенные идут параллельно. У старых есть своя доля в каждом пакете.
     now = time.time()
     import applications
 
-    ids, _names, _letters = applications.prior(w)
+    ids, names, _letters = applications.prior(w)
     rejected = w.rejected()
     q = "select id,data from jobs where stage='details' and retry<=? and "
     # Сначала самые сильные оценки из каждой группы, независимо от файла и даты.
@@ -365,50 +373,76 @@ def details(db, w, limit=12, delay=time.sleep, reader=refresh):
 
     recent, backlog = ranked("seen>0"), ranked("seen=0")
     rows = []
+    if limit==4 and int(now//10)%5==0:
+        recent=recent[2:3]+recent[:2]+recent[3:]
+        backlog=backlog[2:3]+backlog[:2]+backlog[3:]
     for i in range(max(len(recent),len(backlog))):
         for group in (recent,backlog):
             if i < len(group) and len(rows)<limit:
                 rows.append(group[i])
-    denials = 0
-    for i, r in enumerate(rows):
-        v = json.loads(r["data"])
-        if str(r["id"]) in ids:
+    urgent=db.execute(q+"first>? and json_extract(data,'$._fast_until')>? order by p1 desc,first limit ?",(now,now-970,now,limit)).fetchall()
+    top_ids={r["id"] for r in urgent}
+    rows=(urgent+[r for r in rows if r["id"] not in top_ids])[:limit]
+    denials = get(db,"denials",0)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        def downloads():
+            previous=None
+            for r in rows:
+                v=json.loads(r["data"])
+                if str(r["id"]) in ids or (v.get("company") and applications.key(v) in names):
+                    with db:
+                        move(db,r["id"],"duplicate")
+                    continue
+                if previous:
+                    delay(1.8)
+                    if previous[1].done():
+                        yield previous
+                        previous=None
+                current=(r,pool.submit(reader,v))
+                if previous:
+                    yield previous
+                previous=current
+            if previous:
+                yield previous
+        for r,future in downloads():
+            try:
+                stage,v=future.result()
+                if denials:
+                    with db:
+                        put(db,"denials",0)
+                denials = 0
+            except PermissionError:
+                with db:
+                    move(db, r["id"], "restricted", "not_public", checked=time.time())
+                denials += 1
+                with db:
+                    put(db,"denials",denials%2)
+                if denials >= 2:
+                    raise RuntimeError("site access denied") from None
+                continue
+            except (ValueError, TypeError, KeyError):
+                with db:
+                    move(db, r["id"], "details", "parse", retry=time.time() + 1800)
+                continue
+            latest=db.execute("select stage,data from jobs where id=?", (r["id"],)).fetchone()
+            if latest["stage"] != "details" or latest["data"] != r["data"]:
+                continue
+            if stage == "full" and (
+                v["company"] in rejected
+                or re.search(w.SKIP_COMPANY, v["company"] or "", re.IGNORECASE)
+                or re.search(w.core.DISABLED, v["desc"], re.IGNORECASE)
+                or w.pick.bans_ai(v["desc"])
+            ):
+                stage = "manual"
             with db:
-                move(db, r["id"], "duplicate")
-            continue
-        if i:
-            delay(2.5)
-        try:
-            stage, v = reader(v)
-            denials = 0
-        except PermissionError:
-            with db:
-                move(db, r["id"], "restricted", "not_public", checked=time.time())
-            denials += 1
-            if denials >= 2:
-                raise RuntimeError("site access denied") from None
-            continue
-        except (ValueError, TypeError, KeyError):
-            with db:
-                move(db, r["id"], "details", "parse", retry=time.time() + 1800)
-            continue
-        if db.execute("select stage from jobs where id=?", (r["id"],)).fetchone()[0] != "details":
-            continue
-        if stage == "full" and (
-            v["company"] in rejected
-            or re.search(w.SKIP_COMPANY, v["company"] or "", re.IGNORECASE)
-            or re.search(w.core.DISABLED, v["desc"], re.IGNORECASE)
-            or w.pick.bans_ai(v["desc"])
-        ):
-            stage = "manual"
-        with db:
-            move(db, r["id"], stage, data=json.dumps(v, ensure_ascii=False), checked=time.time())
+                move(db, r["id"], stage, data=json.dumps(v, ensure_ascii=False), checked=time.time())
     return len(rows)
 
 
 def full_gate(db, w):
     rows = db.execute(
-        "select id,data from jobs where stage='full' and retry<=? order by seen>0 desc,checked limit 20",
+        "select id,data from jobs where stage='full' and retry<=? order by json_extract(data,'$._fast_until') desc,seen>0 desc,checked limit 100",
         (time.time(),),
     ).fetchall()
     if not rows:
@@ -438,7 +472,7 @@ def review(db, w, model=None):
     now = time.time()
     ids, names, letters = a.prior(w)
     q = "select id,data,checked from jobs where stage='gpt' and "
-    recent = db.execute(q + "seen>0 order by p2 desc,checked limit 6").fetchall()
+    recent = db.execute(q + "seen>0 order by json_extract(data,'$._fast_until') desc,p2 desc,checked limit 6").fetchall()
     history = db.execute(
         q + "seen=0 order by p2 desc,checked limit 6"
     ).fetchall()
@@ -470,6 +504,8 @@ def review(db, w, model=None):
                 elif candidate.valid_letter(d["letter"], v):
                     stage = "ready"
                     v["_proposal"] = d
+            v["_track"]=d.get("track","skip")
+            v["_auto_pct"]=d.get("auto_pct")
             db.execute(
                 "update jobs set stage=?,reason=?,score=?,reviewed=?,data=? where id=? and stage='gpt'",
                 (stage, reason, d["score"], now, json.dumps(v, ensure_ascii=False), v["id"]),
@@ -486,14 +522,17 @@ def send_next(db, w, state, reader=refresh):
     if not a.live() or state.get("paused") or not w.AUTO_APPLY:
         return
     recent = [at for at in state["attempts"].values() if now - at < 86400]
-    if len(recent) >= w.APPLY_PER_DAY or now < a.next_allowed(w, state):
+    if len(recent) >= w.APPLY_PER_DAY:
         return
     r = db.execute(
-        "select id,data,score,checked from jobs where stage='ready' order by score desc,reviewed limit 1"
+        """select id,data,score,checked from jobs where stage='ready'
+           order by coalesce(json_extract(data,'$._fast_until')>?,0) desc,score desc,reviewed limit 1""",(now,)
     ).fetchone()
     if not r:
         return
     v = json.loads(r["data"])
+    if now < a.next_allowed(w,state,v):
+        return
     d = v.pop("_proposal")
     vid = str(v["id"])
     ids, names, letters = a.prior(w)
@@ -502,7 +541,9 @@ def send_next(db, w, state, reader=refresh):
             move(db, r["id"], "duplicate")
         return
     if (
-        not candidate.valid_letter(d["letter"], v)
+        d.get("track") not in ("A","B")
+        or (d.get("track")=="B" and d.get("auto_pct",0)<80)
+        or not candidate.valid_letter(d["letter"], v)
         or d.get("model") != candidate.ROUTE
         or d["score"] != r["score"]
         or d.get("generator") != candidate.MODEL
@@ -571,7 +612,7 @@ def send_next(db, w, state, reader=refresh):
 
 def search_tick(db, w):
     for src in SOURCES:
-        if time.time() - get(db, "last" + src, 0) < 60:
+        if time.time() - get(db, "last" + src, 0) < 15:
             continue
         n, p, total = scan(db, src)
         w.log(
@@ -589,7 +630,7 @@ def search_tick(db, w):
 
 
 def filter_tick(db, w):
-    n = gate(db, w.core.dec_gate, w.DEC_S1)
+    n = gate(db, w.core.dec_gate, w.DEC_S1,limit=500)
     m = full_gate(db, w)
     if n or m:
         w.log("Decision", n, "по описаниям", m)

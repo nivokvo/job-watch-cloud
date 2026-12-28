@@ -30,6 +30,7 @@ jobs:
         run: |
           python -B cloud_apply/runner/test_paging.py
           python -B cloud_apply/runner/test_batch.py
+          python -B cloud_apply/runner/test_priority.py
       - name: Install runtime
         run: |
           pip install -q patchright==1.61.2 cryptography==46.0.6

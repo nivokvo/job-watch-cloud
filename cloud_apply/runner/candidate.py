@@ -22,6 +22,8 @@ PROMPT=CONF["PROMPT"]
 MODEL = "gpt-6.3-astra"  # Pi с авторизацией ChatGPT
 FIELDS = {
     "index": "integer",
+    "track": "string",
+    "auto_pct": "integer",
     "score": "integer",
     "compatible": "boolean",
     "needs_manual": "boolean",
@@ -96,6 +98,12 @@ def decision(v, r):
     if type(sc) is not int or not 0 <= sc <= 10:
         raise ValueError("invalid score")
     out = {"score": sc, "model": ROUTE, "generator": MODEL, "reason": "fit"}
+    track,auto = r.get("track"),r.get("auto_pct")
+    if track not in ("A","B") or type(auto) is not int or not 0<=auto<=100:
+        return out
+    out.update(track=track,auto_pct=auto)
+    if track=="B" and auto<80:
+        return dict(out,reason="automation")
     if sc < 6 or v.get("test") or r["compatible"] is not True or r["needs_manual"] is not False:
         return out
     if re.search(
