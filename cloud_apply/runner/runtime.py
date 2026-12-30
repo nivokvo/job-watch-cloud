@@ -248,6 +248,10 @@ def run(store,*,event_token=None):
                     STATUS[fn.__name__]=time.time()
                 except Exception as exc:
                     db.rollback()
+                    if fn in (flow.search_tick,flow.catalog_tick):
+                        feed_context=flow.feed_error_status(exc,time.time())
+                        if feed_context is not None:
+                            STATUS["feed_error"]=feed_context
                     log("ошибка этапа",fn.__name__,type(exc).__name__+":"+str(getattr(exc,"errno",None))+":"+str(exc.__traceback__.tb_next.tb_lineno if exc.__traceback__.tb_next else 0))
                     delay=120
                     if isinstance(exc,candidate.SubscriptionUnavailable):

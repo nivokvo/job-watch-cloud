@@ -90,7 +90,14 @@ def ingest(db, rows, source, *, feed_kind=None):
                         and stamps==sorted(stamps) and type(page) is int and page>=0):
                     data["_timing"].update(zip(keys,stamps))
                     data["_timing"].update(feed_source=source,feed_kind=feed_kind,feed_page=page,
-                                           enqueue_started=time.time())
+                                           enqueue_started=time.time(),feed_version="initial")
+                    if feed_kind=="head":
+                        prior=trace.get("prior_head_status")
+                        if prior in ("unknown","returned","published_after_prior","not_returned_complete","not_returned_in_range"):
+                            data["_timing"]["prior_head_status"]=prior
+                        at=trace.get("prior_head_response_received")
+                        if type(at) in (int,float) and math.isfinite(at) and 0<at<=stamps[0]:
+                            data["_timing"]["prior_head_response_received"]=at
         payload = json.dumps(data, ensure_ascii=False)
         row = db.execute(
             "insert or ignore into jobs(id,source,data,stage,first,seen,in_by,in_remote) values(?,?,?,'gemini',?,?,?,?)",
@@ -108,7 +115,7 @@ def ingest(db, rows, source, *, feed_kind=None):
         if not row.rowcount and fresh:
             # При повторной публикации даём новой версии пройти фильтры заново.
             old = db.execute(
-                "select data,stage,seen from jobs where id=?", (data["id"],)
+                "select data,stage,seen,first from jobs where id=?", (data["id"],)
             ).fetchone()
             prev = json.loads(old["data"])
             if prev.get("_discovered") and "_discovered" in data and prev.get("pub")==data.get("pub"):
@@ -119,6 +126,10 @@ def ingest(db, rows, source, *, feed_kind=None):
             ]
             if not changed and isinstance(prev.get("_timing"),dict):
                 data["_timing"]=prev["_timing"]
+                payload=json.dumps(data,ensure_ascii=False)
+            if changed and "feed_version" in data["_timing"]:
+                data["_timing"]["feed_version"]="repost" if (data.get("pub") or "")>(prev.get("pub") or "") else "rename"
+                data["_timing"]["first_ingest"]=old["first"]
                 payload=json.dumps(data,ensure_ascii=False)
             if changed and old["stage"] not in ("attempted", "sent", "duplicate", "needs_visibility"):
                 db.execute(
@@ -255,10 +266,88 @@ def public(path, *, feed_timing=None):
     return json.loads(html.unescape(m[1]), strict=False)
 
 
+class FeedRows(list):
+    """List-compatible response carrying page timing even for an empty page."""
+
+
 def stamp_feed_rows(rows, timing, page):
     trace=dict(timing,feed_page=page,feed_rows_ready=time.time())
-    for row in rows:
+    stamped=FeedRows(rows)
+    stamped.feed_trace=trace
+    for row in stamped:
         row["_feed_timing"]=trace
+    return stamped
+
+
+def _head_observation(rows, total, more):
+    # Store only bounded IDs and numeric observation metadata, never vacancy text.
+    trace=getattr(rows,"feed_trace",None)
+    if trace is None and rows:
+        trace=rows[0].get("_feed_timing")
+    stamps=[trace.get(k) for k in ("feed_request_started","feed_response_received","feed_rows_ready")] if isinstance(trace,dict) else []
+    ids=[int(v["id"]) for v in rows if str(v.get("id","")).isdecimal()]
+    valid=(len(stamps)==3 and all(type(t) in (int,float) and math.isfinite(t) and 0<t<=time.time() for t in stamps)
+           and stamps==sorted(stamps) and trace.get("feed_page")==0 and len(rows)<=100
+           and len(ids)==len(rows)==len(set(ids)))
+    if not valid:
+        return {"valid":False}
+    pubs=[v.get("publication_ts") for v in rows]
+    ordered=(bool(pubs) and all(type(t) in (int,float) and math.isfinite(t) and 0<t<=stamps[1] for t in pubs)
+             and pubs==sorted(pubs,reverse=True))
+    return {"valid":True,"response":stamps[1],"count":len(rows),"ids":ids,
+            "complete":bool(rows) and more is False and total==len(rows),"sorted":ordered,
+            "oldest":pubs[-1] if ordered else None,"newest":pubs[0] if ordered else None}
+
+
+def _prior_head_context(v, previous):
+    result={"prior_head_status":"unknown"}
+    if not isinstance(previous,dict) or previous.get("valid") is not True:
+        return result
+    at=previous.get("response")
+    trace=v.get("_feed_timing")
+    started=trace.get("feed_request_started") if isinstance(trace,dict) else None
+    if not all(type(t) in (int,float) and math.isfinite(t) for t in (at,started)) or not 0<at<=started:
+        return result
+    result["prior_head_response_received"]=at
+    ids=previous.get("ids")
+    count=previous.get("count")
+    if not isinstance(ids,list) or type(count) is not int or count!=len(ids) or not 0<count<=100 or not all(type(i) is int for i in ids) or len(set(ids))!=count:
+        return result
+    if not str(v.get("id","")).isdecimal():
+        return result
+    if int(v["id"]) in ids:
+        result["prior_head_status"]="returned"
+        return result
+    pub=v.get("publication_ts")
+    if type(pub) not in (int,float) or not math.isfinite(pub) or pub<=0:
+        return result
+    if pub>at:
+        result["prior_head_status"]="published_after_prior"
+    elif previous.get("complete") is True:
+        result["prior_head_status"]="not_returned_complete"
+    elif previous.get("sorted") is True:
+        lo,hi=previous.get("oldest"),previous.get("newest")
+        if all(type(t) in (int,float) and math.isfinite(t) for t in (lo,hi)) and 0<lo<pub<=hi<=at:
+            result["prior_head_status"]="not_returned_in_range"
+    return result
+
+
+def _mark_feed_error(exc, src, lane, page):
+    # Exception metadata only; preserve type, message and existing runtime backoff.
+    try:
+        exc.feed_error_context={"source":src,"lane":lane,"page":page}
+    except (AttributeError,TypeError):
+        pass
+
+
+def feed_error_status(exc, now):
+    context=getattr(exc,"feed_error_context",None)
+    if not isinstance(context,dict):
+        return None
+    source,lane,page=(context.get(k) for k in ("source","lane","page"))
+    if not isinstance(source,str) or source not in SOURCES or lane not in ("head","overlap","history","catalog"):
+        return None
+    return {"source":source,"lane":lane,"page":page if type(page) is int and page>=0 else None,"at":now}
 
 
 def search(src, page):
@@ -272,7 +361,7 @@ def search(src, page):
         raise ValueError("unexpected page")
     nxt = (result.get("paging") or {}).get("next") or {}
     rows = [core.norm(v) for v in result["vacancies"]]
-    stamp_feed_rows(rows,timing,page)
+    rows=stamp_feed_rows(rows,timing,page)
     return (
         rows,
         int(result["totalResults"]),
@@ -281,20 +370,38 @@ def search(src, page):
 
 
 def scan(db, src, fetch=search, delay=time.sleep):
+    context={"lane":"head","page":0}
+    try:
+        return _scan(db,src,fetch,delay,context)
+    except Exception as exc:
+        _mark_feed_error(exc,src,context["lane"],context["page"])
+        raise
+
+
+def _scan(db, src, fetch, delay, context):
     # Первый экран читаем заново. При всплеске идём до перекрытия с предыдущим экраном.
     old = set(get(db, "head" + src, []))
     page = added = 0
     previous = None
     history = get(db, "history" + src, 1)
+    previous_observation=get(db,"head_observation"+src)
     while True:
+        context.update(lane="head" if page==0 else "overlap",page=page)
         rows, total, more = fetch(src, page)
         ids = [int(v["id"]) for v in rows]
         if not ids and total:
             raise ValueError("empty page")
         if page == 0:
             head = ids
+            observation=_head_observation(rows,total,more)
+            for row in rows:
+                trace=row.get("_feed_timing")
+                if isinstance(trace,dict):
+                    row["_feed_timing"]=dict(trace,**_prior_head_context(row,previous_observation))
         with db:
             added += ingest(db, rows, src, feed_kind="head" if page==0 else "overlap")
+            if page==0:
+                put(db,"head_observation"+src,observation)
         page += 1
         if not old or len(old.intersection(ids)) >= min(15, len(old)) or not more:
             break
@@ -317,6 +424,7 @@ def scan(db, src, fetch=search, delay=time.sleep):
                 put(db, "history" + src, None)
                 put(db, "end" + src, time.time())
         else:
+            context.update(lane="history",page=history)
             delay(1.5)
             rows, total, more = fetch(src, history)
             with db:
@@ -1005,7 +1113,7 @@ def catalog(db, src, load=None):
         raise ValueError("unconfirmed catalog scope")
     rows = [core.norm(v) for v in result["vacancies"]]
     if instrument:
-        stamp_feed_rows(rows,timing,page)
+        rows=stamp_feed_rows(rows,timing,page)
     total = int(result["totalResults"])
     nxt = (result.get("paging") or {}).get("next") or {}
     more = nxt.get("page") == page + 1 and not nxt.get("disabled", False)
@@ -1040,6 +1148,10 @@ def catalog_tick(db, w):
         state = get(db, "catalog_" + src, {})
         if state and not state["queries"]:
             continue
-        n = catalog(db, src)
+        try:
+            n = catalog(db, src)
+        except Exception as exc:
+            _mark_feed_error(exc,src,"catalog",state.get("page"))
+            raise
         w.log("специальности", src, "новых", n)
         time.sleep(2)
