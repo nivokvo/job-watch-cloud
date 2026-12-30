@@ -57,7 +57,7 @@ def candidate_batch(db, attempted, *, now=None, limit=MAX_BATCH, prefilter=None)
         if not fresh(v,checked,now) or str(v.get('id'))!=str(vid) or (prefilter is not None and not prefilter(v,reason)) :
             continue
         data={k:v.get(k) for k in SAFE_FIELDS}
-        timing={k:t for k,t in v.get("_timing",{}).items() if k in ("ingest","brief","details","full","text","shortlist","dot_pending") and is_stamp(t)}
+        timing={k:t for k,t in v.get("_timing",{}).items() if k in ("published","ingest","brief","details","full","text","shortlist","dot_pending") and is_stamp(t)}
         out.append(dict(vacancy=data,checked=checked,reason=reason,model_score=score,binding=fingerprint(data),timing=timing))
         if len(out)==limit:
             break

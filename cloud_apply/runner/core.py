@@ -1,6 +1,7 @@
 import re, json, html, subprocess, time, os, tempfile
 import json
 from pathlib import Path
+from timing import publication_timestamp
 CONF=json.loads(Path("private.json").read_text())
 def norm(v):
     c = v.get("compensation") or {}
@@ -10,7 +11,7 @@ def norm(v):
     s = v.get("snippet") or {}
     flat = lambda key, el: sum([x.get(el, []) for x in (v.get(key) or []) if isinstance(x, dict)], [])
     return dict(id=v["vacancyId"], name=v["name"], company=(v.get("company") or {}).get("visibleName") or "", employer=str((v.get("company") or {}).get("id") or ""),
-                area=v["area"]["name"], sal=sal, pub=v["publicationTime"]["$"][:16], resp=v.get("responsesCount"),
+                area=v["area"]["name"], sal=sal, pub=v["publicationTime"]["$"][:16], publication_ts=publication_timestamp(v["publicationTime"]["$"]), resp=v.get("responsesCount"),
                 exp=v.get("workExperience"), hours=flat("workingHours", "workingHoursElement"),
                 formats=flat("workFormats", "workFormatsElement"),
                 letter=v.get("@responseLetterRequired"), test=v.get("userTestPresent"),

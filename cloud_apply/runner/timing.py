@@ -11,3 +11,12 @@ def fresh_deadline(pub, now):
 
 def is_new(v, now):
     return bool(v and v.get("_fast_until",0)>now and fresh_deadline(v.get("pub"),now)>now)
+
+
+def publication_timestamp(raw):
+    """Precision telemetry only; never change the minute-level repost key."""
+    try:
+        stamp=dt.datetime.fromisoformat(raw)
+        return stamp.timestamp() if stamp.tzinfo is not None else None
+    except (ValueError,TypeError,OverflowError,OSError):
+        return None

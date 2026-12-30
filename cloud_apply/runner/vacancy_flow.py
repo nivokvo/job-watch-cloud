@@ -25,6 +25,7 @@ FIELDS = [
     "formats",
     "hours",
     "pub",
+    "publication_ts",
     "resp",
     "req",
     "resp_text",
@@ -69,6 +70,8 @@ def ingest(db, rows, source):
         data = {k: v[k] for k in FIELDS if k in v}
         data["id"] = int(v["id"])
         data["_timing"]={"ingest":now}
+        if type(data.get("publication_ts")) in (int,float):
+            data["_timing"]["published"]=data["publication_ts"]
         if source == "pending" and v.get("desc"):
             data["req"] = v["desc"][:300]
         fresh = source in SOURCES
