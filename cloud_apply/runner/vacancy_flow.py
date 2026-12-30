@@ -322,7 +322,10 @@ def refresh(v):
     # Only explicit mandatory onsite attendance abroad is rejected before the
     # textual gates. Tags and ambiguous format alone do not prove a blocker.
     mandatory_site=re.search(r"(?:только|исключительно)\s+(?:работа\s+)?(?:в офисе|на объекте|на месте)|обязательн\w*\s+(?:личн\w*\s+)?присутствие\s+(?:в офисе|на объекте)|office only|must be on.site",desc,re.I)
-    if area.get("countryIsoCode")!="BY" and mandatory_site:
+    # Negation, alternative/hybrid format and unspecified country are not a
+    # proven exclusion. Send these to full Decision rather than hard-reject.
+    ambiguous_site=re.search(r"удал[её]н|дистанцион|гибрид|remote|hybrid|\bnot\b|\bне\b",desc,re.I)
+    if area.get("countryIsoCode") not in (None,"","BY") and mandatory_site and not ambiguous_site:
         return "outside",v
     if not desc:
         raise ValueError("missing description")

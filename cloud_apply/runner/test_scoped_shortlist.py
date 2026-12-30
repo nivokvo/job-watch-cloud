@@ -43,6 +43,10 @@ for country,formats,desc,outcome in [
     ('BY',['HYBRID'],'Минск, гибрид, частичная занятость по результату.', 'full'),
     ('RU',['ON_SITE'],'Требуется обязательное присутствие в офисе.', 'outside'),
     ('RU',['ON_SITE'],'Формат обсуждается на собеседовании.', 'full'),
+    ('RU',['ON_SITE'],'Обязательное присутствие в офисе не требуется.', 'full'),
+    ('RU',['ON_SITE'],'Не только в офисе: возможна удалённая работа.', 'full'),
+    ('RU',[],'Работа исключительно в офисе; возможен гибрид.', 'full'),
+    (None,[],'Обязательное присутствие в офисе.', 'full'),
 ]:
     job.update(area={'countryIsoCode':country,'name':'Минск' if country=='BY' else 'Example'},workFormats=formats,description=desc)
     with patch.object(flow,'public',return_value=raw):assert flow.refresh(v)[0]==outcome
