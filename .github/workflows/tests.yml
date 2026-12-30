@@ -30,3 +30,4 @@ jobs:
           python -B runner/test_text_unavailable_review.py
           python -B runner/test_review_signal.py
           python -B runner/test_hidden_resume.py
+          python -B runner/test_feed_timing.py
