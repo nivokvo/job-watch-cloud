@@ -60,7 +60,7 @@ def put(db, k, v):
     db.execute("insert or replace into meta values(?,?)", (k, json.dumps(v)))
 
 
-def ingest(db, rows, source):
+def ingest(db, rows, source, *, feed_kind=None):
     from timing import fresh_deadline
     now = time.time()
     n = 0
@@ -79,6 +79,18 @@ def ingest(db, rows, source):
             until=fresh_deadline(data.get("pub"),now)
             if until:
                 data.update(_fast_until=until,_discovered=now)
+            # Observed timestamps only, not a claim about when the site first
+            # made a vacancy visible. Preserve the initial snapshot on re-scan.
+            trace=v.get("_feed_timing")
+            keys=("feed_request_started","feed_response_received","feed_rows_ready")
+            if isinstance(trace,dict) and feed_kind in ("head","overlap","history","catalog"):
+                stamps=[trace.get(k) for k in keys]
+                page=trace.get("feed_page")
+                if (all(type(t) in (int,float) and 0<t<=now and math.isfinite(t) for t in stamps)
+                        and stamps==sorted(stamps) and type(page) is int and page>=0):
+                    data["_timing"].update(zip(keys,stamps))
+                    data["_timing"].update(feed_source=source,feed_kind=feed_kind,feed_page=page,
+                                           enqueue_started=time.time())
         payload = json.dumps(data, ensure_ascii=False)
         row = db.execute(
             "insert or ignore into jobs(id,source,data,stage,first,seen,in_by,in_remote) values(?,?,?,'gemini',?,?,?,?)",
@@ -199,7 +211,9 @@ def stats(db):
     ]
 
 
-def public(path):
+def public(path, *, feed_timing=None):
+    if feed_timing is not None:
+        feed_timing["feed_request_started"]=time.time()
     r = subprocess.run(
         [
             "curl",
@@ -218,6 +232,10 @@ def public(path):
         timeout=32,
         check=False,
     )
+    if feed_timing is not None:
+        # curl completed; this is when the response bytes were received, not
+        # the server-side visibility timestamp or first byte.
+        feed_timing["feed_response_received"]=time.time()
     body, _, status = r.stdout.rpartition(b"\n")
     if status in (b"404", b"410") and path.startswith("vacancy/"):
         return None
@@ -237,16 +255,24 @@ def public(path):
     return json.loads(html.unescape(m[1]), strict=False)
 
 
+def stamp_feed_rows(rows, timing, page):
+    trace=dict(timing,feed_page=page,feed_rows_ready=time.time())
+    for row in rows:
+        row["_feed_timing"]=trace
+
+
 def search(src, page):
     import core
 
-    result = public("search/vacancy?" + SOURCES[src] + "&" + ORDER + "&page=" + str(page))[
+    timing={}
+    result = public("search/vacancy?" + SOURCES[src] + "&" + ORDER + "&page=" + str(page),feed_timing=timing)[
         "vacancySearchResult"
     ]
     if int(result["criteria"]["page"]) != page:
         raise ValueError("unexpected page")
     nxt = (result.get("paging") or {}).get("next") or {}
     rows = [core.norm(v) for v in result["vacancies"]]
+    stamp_feed_rows(rows,timing,page)
     return (
         rows,
         int(result["totalResults"]),
@@ -268,7 +294,7 @@ def scan(db, src, fetch=search, delay=time.sleep):
         if page == 0:
             head = ids
         with db:
-            added += ingest(db, rows, src)
+            added += ingest(db, rows, src, feed_kind="head" if page==0 else "overlap")
         page += 1
         if not old or len(old.intersection(ids)) >= min(15, len(old)) or not more:
             break
@@ -294,7 +320,7 @@ def scan(db, src, fetch=search, delay=time.sleep):
             delay(1.5)
             rows, total, more = fetch(src, history)
             with db:
-                added += ingest(db, rows, src)
+                added += ingest(db, rows, src, feed_kind="history")
                 put(db, "history" + src, history + 1 if more else None)
                 if not more:
                     put(db, "end" + src, time.time())
@@ -939,11 +965,14 @@ def partitions(groups, key="professional_role", target=1300):
         yield urlencode(batch)
 
 
-def catalog(db, src, load=public):
+def catalog(db, src, load=None):
     from urllib.parse import parse_qs
 
     import core
 
+    instrument=load is None
+    if load is None:
+        load=public
     key = "catalog_" + src
     state = get(db, key, {})
     base = "search/vacancy?" + SOURCES[src] + "&" + ORDER
@@ -963,7 +992,9 @@ def catalog(db, src, load=public):
         return 0
     query = state["queries"][0]
     page = state["page"]
-    data = load(base + "&" + query + "&page=" + str(page))
+    timing={}
+    path=base + "&" + query + "&page=" + str(page)
+    data = load(path,feed_timing=timing) if instrument else load(path)
     result = data["vacancySearchResult"]
     criteria = result["criteria"]
     expected = parse_qs(query)
@@ -972,6 +1003,8 @@ def catalog(db, src, load=public):
     ):
         raise ValueError("unconfirmed catalog scope")
     rows = [core.norm(v) for v in result["vacancies"]]
+    if instrument:
+        stamp_feed_rows(rows,timing,page)
     total = int(result["totalResults"])
     nxt = (result.get("paging") or {}).get("next") or {}
     more = nxt.get("page") == page + 1 and not nxt.get("disabled", False)
@@ -996,7 +1029,7 @@ def catalog(db, src, load=public):
     else:
         state["page"] += 1
     with db:
-        n = ingest(db, rows, src)
+        n = ingest(db, rows, src, feed_kind="catalog")
         put(db, key, state)
     return n
 
