@@ -1,4 +1,4 @@
-"""Read encrypted Dot review inbox; merge only into the run's disposable config.
+"""Read scoped Dot review inbox; merge only into the run's disposable config.
 No remote private PUT, no model, no browser action, no submission in this module.
 """
 import json
@@ -6,6 +6,7 @@ import os
 import re
 import time
 from pathlib import Path
+from employment_letter import genuine_candidate_letter
 
 UUID=re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z')
 TERMINAL=frozenset(('sent','attempted','duplicate','manual','closed','outside','restricted'))
@@ -15,7 +16,7 @@ ENTRY_KEYS=frozenset(('name','company','desc','letter','resume','score','track',
 def valid_entry(item,resumes,now):
     return (isinstance(item,dict) and set(item)==ENTRY_KEYS
         and all(isinstance(item[k],str) and item[k].strip() for k in ('name','company','desc','letter','resume'))
-        and 100<=len(item['letter'].strip())<=2000 and item['resume'] in resumes
+        and 100<=len(item['letter'].strip())<=2000 and item['resume'] in resumes and genuine_candidate_letter(item['letter'])
         and type(item['score']) is int and 6<=item['score']<=10
         and item['track'] in ('A','B') and type(item['auto_pct']) is int and 0<=item['auto_pct']<=100
         and (item['track']=='A' or item['auto_pct']>=80)
@@ -98,3 +99,25 @@ def ack_after_checkpoint(store,db,tracked):
             except (OSError,ValueError,TypeError):
                 pass
     return count
+
+
+def publish_shortlist(store,db,state,prior_ids,now=None):
+    """Publish only public posting fields, not profile/config/history."""
+    from dot_review_handoff import candidate_batch
+    now=time.time() if now is None else now
+    attempted=set(state.get("attempts",{}))|set(prior_ids)
+    def screened(v,reason):
+        # No mandatory remote tag: use textual compatibility from the earlier
+        # model gates and final reviewer (remote, or study-compatible Minsk hybrid).
+        if not isinstance(v.get("desc"),str) or not 80<=len(v["desc"])<12000:
+            return False
+        # All new dot_final candidates already survived the final Gemini gate.
+        if reason=="dot_final":return True
+        c=v.get("_check2") or v.get("_check1") or {}
+        return (c.get("block")=="none" and all(c.get(k) is True for k in ("skills_ok","time_ok","access_ok"))
+                and (c.get("a",0)>=8 or c.get("b",0)>=8 and c.get("auto",0)>=80))
+    paused=bool(state.get("paused"))
+    candidates=[] if paused else candidate_batch(db,attempted,now=now,limit=12,prefilter=screened)
+    payload=dict(as_of=now,paused=paused,candidates=candidates)
+    store.publish_shortlist(payload,generated=int(now*1000))
+    return len(candidates)

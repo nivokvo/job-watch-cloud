@@ -57,7 +57,8 @@ with tempfile.TemporaryDirectory() as d:
     cs=CheckpointStore()
     ns=dict(write_usage=lambda db:events.append('usage'),sqlite3=sqlite3,gzip=gzip,DB=cs,
             save_state=lambda:events.append('state'),Path=lambda p:login,DOT_FINAL_REVIEW=True,
-            REVIEW_TRACKED={RID:{'42'}},STATUS={},review_inbox=SimpleNamespace(ack_after_checkpoint=lambda *x:events.append('ack') or 1))
+            REVIEW_TRACKED={RID:{'42'}},STATUS={},a=SimpleNamespace(prior=lambda w:(set(),[],set()),read=lambda *x:{},STATE='state'),
+            sys=__import__('sys'),__name__=__name__,review_inbox=SimpleNamespace(ack_after_checkpoint=lambda *x:events.append('ack') or 1,publish_shortlist=lambda *x:events.append('shortlist') or 0))
     exec(compile(ast.Module(body=[fn],type_ignores=[]),'checkpoint-test','exec'),ns)
     with sqlite3.connect(':memory:') as checkpoint_db:
         checkpoint_db.execute('create table example(id int)')
@@ -66,7 +67,7 @@ with tempfile.TemporaryDirectory() as d:
         else:raise AssertionError('missing failure')
         assert events==['usage','queue']  # no ACK on failed checkpoint
         events.clear();cs.fail=False;ns['checkpoint'](checkpoint_db)
-        assert events==['usage','queue','state','login','ack']
+        assert events==['usage','queue','state','login','ack','shortlist']
 print('PASS: ACK absent on failed durable queue write; ordered after successful queue/state/login save')
 
 # Exact main.restore logic must not retrieve OAuth when Dot final mode is on.

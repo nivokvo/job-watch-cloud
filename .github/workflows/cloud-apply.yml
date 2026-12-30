@@ -37,6 +37,8 @@ jobs:
           python -B cloud_apply/runner/test_fallback.py
           python -B cloud_apply/runner/test_dot_review_handoff.py
           python -B cloud_apply/runner/test_review_inbox.py
+          python -B cloud_apply/runner/test_scoped_shortlist.py
+          python -B cloud_apply/runner/test_employment_letter.py
       - name: Install runtime
         run: |
           pip install -q patchright==1.61.2 cryptography==46.0.6

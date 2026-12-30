@@ -7,6 +7,7 @@ import json
 import re
 import time
 import unicodedata
+from employment_letter import genuine_candidate_letter
 
 MAX_AGE = 86400
 MAX_EXPIRY = 4 * 3600
@@ -14,7 +15,8 @@ MAX_BATCH = 12
 SAFE_FIELDS = ('id','name','company','desc','pub','formats','hours','exp','country','sal','resp',
                'test','antifraud','audit','contract','found_at','verified_active')
 CHECKS = ('skills_match','schedule_match','location_match','pay_acceptable','automation_permitted',
-          'application_requirements_met','no_unconfirmed_commitments','claims_checked')
+          'application_requirements_met','no_unconfirmed_commitments','claims_checked',
+          'employment_application','no_commercial_pitch')
 MANUAL_REQUEST = re.compile(r'в сопроводительн|отклик\w*\s+(?:укаж|напиш|прилож)|вместе с откликом|'
                             r'как откликнуться[\s.:–—-]*(?:расскаж|напиш|пришл)|отклики без ответов', re.I)
 PLACEHOLDER = re.compile(r'\[(?:имя|компания|встав|ссылка|ответ|уточн)|\{[^}]+\}|<[^>]+>', re.I)
@@ -38,7 +40,7 @@ def fresh(v, checked, now):
             and not any(v.get(k) for k in ('test','antifraud','audit')) and not v.get('_proposal'))
 
 
-def candidate_batch(db, attempted, *, now=None, limit=MAX_BATCH):
+def candidate_batch(db, attempted, *, now=None, limit=MAX_BATCH, prefilter=None):
     """Select recent, unattempted manual-review candidates; no state mutation.
     Caller uses a read-only in-memory checkpoint, never production writable DB.
     Return a small private dict with source posting text for human/Dot review.
@@ -46,16 +48,17 @@ def candidate_batch(db, attempted, *, now=None, limit=MAX_BATCH):
     now = time.time() if now is None else now
     if type(limit) is not int or not 1<=limit<=MAX_BATCH:
         raise ValueError('invalid limit')
-    rows=db.execute("select id,data,checked,reason,score from jobs where stage='review_needed' and checked>? order by checked desc,score desc",(now-MAX_AGE,))
+    rows=db.execute("select id,data,checked,reason,score from jobs where stage='review_needed' and checked>? order by (reason='dot_final') desc,checked desc,score desc",(now-MAX_AGE,))
     out=[]
     for vid, raw, checked, reason, score in rows:
         if str(vid) in attempted:
             continue
         v=json.loads(raw)
-        if not fresh(v,checked,now) or str(v.get('id'))!=str(vid):
+        if not fresh(v,checked,now) or str(v.get('id'))!=str(vid) or (prefilter is not None and not prefilter(v,reason)) :
             continue
         data={k:v.get(k) for k in SAFE_FIELDS}
-        out.append(dict(vacancy=data,checked=checked,reason=reason,model_score=score, binding=fingerprint(data)))
+        timing={k:t for k,t in v.get("_timing",{}).items() if k in ("ingest","brief","details","full","text","shortlist","dot_pending") and is_stamp(t)}
+        out.append(dict(vacancy=data,checked=checked,reason=reason,model_score=score,binding=fingerprint(data),timing=timing))
         if len(out)==limit:
             break
     return out
@@ -87,7 +90,7 @@ def prepare_handoff(item, review, *, facts, resumes, attempted, now=None):
     if type(score) is not int or not 6<=score<=10 or track not in ('A','B') or type(auto) is not int or not 0<=auto<=100 or (track=='B' and auto<80):
         raise ValueError('fit fails existing limits')
     letter,resume=review.get('letter'),review.get('resume')
-    if not isinstance(letter,str) or not 100<=len(letter.strip())<=2000 or PLACEHOLDER.search(letter) or resume not in resumes:
+    if not isinstance(letter,str) or not 100<=len(letter.strip())<=2000 or PLACEHOLDER.search(letter) or resume not in resumes or not genuine_candidate_letter(letter):
         raise ValueError('letter or resume invalid')
     if review.get('requires_external_action') is not False or review.get('requires_personal_work') is not False:
         raise ValueError('requires separate human action')

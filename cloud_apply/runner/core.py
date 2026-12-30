@@ -30,8 +30,13 @@ GATE_Q1=CONF["GATE_Q1"]
 GATE_Q2=CONF["GATE_Q2"]
 GATE_QO=CONF["GATE_QO"]
 DEC_KEYS="gemini.env"
+# Latest confirmed preferences override stale format-only wording; all jobs in
+# the feeds still receive Decision 2 first. Missing tags are not a negative fact.
+FORMAT_POLICY=" Уточнение кандидата: полная удалёнка или гибрид в Минске, если совместим с учёбой; частичная занятость, проектные задачи в рамках трудоустройства или работы в команде и стажировки подходят; разовый коммерческий заказ не подходит. Не считай отсутствие тега REMOTE или странное название отказом: оцени реальные обязанности, график и место из текста. Вне Минска обязательное присутствие — препятствие; неопределённые условия не означают запрет."
+OFFICE_POLICY=" Считай высоким офисный риск только при явно обязательном присутствии вне Минска или графике/присутствии, несовместимом с учёбой. Гибрид в Минске с гибким режимом не блокер; отсутствие REMOTE не подтверждает офис."
+
 def _gate_line(v, full):
-    head = (f"«{v['name']}» | {v.get('company', '')} | " + ("" if full else f"{v.get('area', '')} | ") +
+    head = (f"«{v['name']}» | {v.get('company', '')} | {v.get('area', '')} | " +
             f"формат: {','.join(v.get('formats') or []) or 'не указан'} | зп: {v.get('sal') or 'не указана'} | опыт: {v.get('exp') or '?'} | ")
     if full:
         d = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", v.get("desc") or ""))).strip()
@@ -52,11 +57,11 @@ def _decision_batch(vs, full, key):
     questions = {}
     for v in vs:
         line = _gate_line(v, full)
-        questions[f"v{v['id']}"] = {"type":"noul", "instructions":(GATE_Q2 if full else GATE_Q1)+line}
+        questions[f"v{v['id']}"] = {"type":"noul", "instructions":(GATE_Q2 if full else GATE_Q1)+FORMAT_POLICY+line}
         if full:
             questions[f"b{v['id']}"] = {"type":"noul","instructions":
                 "Составляют ли основную часть работы повторяемые операции над данными, файлами или документами с проверяемым результатом, которые кандидат сможет автоматизировать даже вне ИТ? "+line}
-            questions[f"o{v['id']}"] = {"type":"noul","instructions":GATE_QO+line}
+            questions[f"o{v['id']}"] = {"type":"noul","instructions":GATE_QO+OFFICE_POLICY+line}
     body=json.dumps({"model":"gemini-decision-2","input":GATE_PROFILE,"questions":questions},ensure_ascii=False)
     answers=_request_decision(body,key)
     scores={k:float(v["noul"]) for k,v in answers.items() if k in questions}
@@ -157,7 +162,7 @@ _TEXT_SCHEMA={
 
 def _text_batch(vs,key,*,recheck=False,final=False):
     schema=_TEXT_SCHEMA
-    prompt=CONF["MIDDLE_PROMPT"]
+    prompt=CONF["MIDDLE_PROMPT"]+FORMAT_POLICY
     if final:
         from shortlist import RULES, AUDIT
         schema=json.loads(json.dumps(schema))

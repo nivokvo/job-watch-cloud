@@ -92,6 +92,28 @@ def checkpoint(db):
     # Only acknowledge review delivery after successful durable queue+state save.
     if DOT_FINAL_REVIEW and REVIEW_TRACKED:
         STATUS["review_inbox_acked"]=STATUS.get("review_inbox_acked",0)+review_inbox.ack_after_checkpoint(DB,db,REVIEW_TRACKED)
+    if DOT_FINAL_REVIEW:
+        try:
+            prior_ids,_,_=a.prior(sys.modules[__name__])
+            STATUS["dot_shortlist_count"]=review_inbox.publish_shortlist(DB,db,a.read(a.STATE,{}),prior_ids)
+            STATUS.pop("dot_shortlist_error",None)
+        except Exception:
+            # Missing review key/route is fail-closed: queue remains pending.
+            STATUS["dot_shortlist_error"]="unavailable"
+
+
+def poll_dot_review(db,state):
+    # The same single sender can accept fresh Dot reviews during its normal run.
+    # No extra workflow dispatch, no model fallback and no remote config overwrite.
+    merged,tracked,summary=review_inbox.restore(DB,db,state,candidate.CONF,candidate.RESUMES)
+    STATUS["review_inbox"]=summary
+    if not summary.get("error") and tracked:
+        if merged!=candidate.CONF.get("reviewed_letters",{}):
+            review_inbox.write_run_config(candidate.CONF,merged)
+        REVIEW_TRACKED.update(tracked)
+        with db:
+            flow.reviewed_matches(db,state,candidate)
+    return not bool(summary.get("error"))
 
 
 def progress(db):
@@ -223,7 +245,8 @@ def run(store):
         th.start()
     start=time.monotonic()
     healthy=False
-    last_beat=last_copy=float("-inf")
+    last_beat=last_copy=last_dot_poll=last_dot_publish=float("-inf")
+    dot_poll_period=30
     with flow.database() as db:
         try:
             while time.monotonic()-start<32*60:
@@ -247,6 +270,24 @@ def run(store):
                     if now-start>540 and not healthy:
                         break
                 state=a.read(a.STATE,{})
+                if DOT_FINAL_REVIEW and now-last_dot_poll>=dot_poll_period:
+                    try:
+                        dot_poll_period=30 if poll_dot_review(db,state) else 120
+                    except Exception:
+                        STATUS["review_inbox"]={"error":"inbox_unavailable"}
+                        dot_poll_period=120
+                    last_dot_poll=now
+                if DOT_FINAL_REVIEW and now-last_dot_publish>=60:
+                    # Small, public-field-only shortlist publication is separate
+                    # from the heavier durable queue checkpoint. A later crash
+                    # cannot send a stale proposal: promotion rechecks current row.
+                    try:
+                        prior_ids,_,_=a.prior(me)
+                        STATUS["dot_shortlist_count"]=review_inbox.publish_shortlist(DB,db,state,prior_ids)
+                        STATUS.pop("dot_shortlist_error",None)
+                    except Exception:
+                        STATUS["dot_shortlist_error"]="unavailable"
+                    last_dot_publish=now
                 before=len(state["attempts"])
                 flow.send_next(db,me,state)
                 if len(state["attempts"])!=before:

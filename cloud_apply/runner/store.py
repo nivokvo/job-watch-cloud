@@ -9,11 +9,12 @@ class Store:
         self.access = "Bearer " + config["token"]
         self.cipher = AESGCM(bytes.fromhex(config["key"]))
 
-    def request(self, name, data=None, method=None):
+
+    def request(self, name, data=None, method=None, extra_headers=None):
         for i in range(3):
             try:
                 req = urllib.request.Request(self.base + "/" + name, data=data, method=method,
-                    headers={"User-Agent":"JobWatch-queue/1.0", "Authorization": self.access, "Content-Type":"application/octet-stream"})
+                    headers={"User-Agent":"JobWatch-queue/1.0", "Authorization": self.access, "Content-Type":"application/octet-stream"} | (extra_headers or {}))
                 with urllib.request.urlopen(req,timeout=75 if name=="score" else 45) as result:
                     return result.read()
             except OSError:
@@ -44,8 +45,18 @@ class Store:
         return json.loads(self.request("review-inbox",method="GET"))["items"]
 
     def read_review(self,rid):
-        # AES-GCM associated data binds ciphertext to its exact inbox pathname.
-        return json.loads(self.get(self.review_path(rid)))
+        # Separate scoped route uses TLS+authenticated storage, not the broad
+        # private-state cipher. The review contains public posting and letter only.
+        return json.loads(self.request(self.review_path(rid),method="GET"))
 
     def ack_review(self,rid):
         return json.loads(self.request(self.review_path(rid),method="DELETE")).get("ok") is True
+
+    def publish_shortlist(self,items,generated=None):
+        if not isinstance(items,dict) or not isinstance(items.get("candidates"),list) or len(items["candidates"])>12:
+            raise ValueError("Invalid shortlist")
+        generated=int(time.time()*1000) if generated is None else generated
+        path="dot-shortlist"
+        raw=json.dumps(items,ensure_ascii=False).encode()
+        result=json.loads(self.request(path,raw,"PUT",{"X-Shortlist-Generated":str(generated),"X-Review-Expires":str(generated+4*3600*1000)}))
+        if result.get("ok") is not True:raise ValueError("Shortlist write failed")

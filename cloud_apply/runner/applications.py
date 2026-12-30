@@ -189,7 +189,9 @@ def submit(w, state, v, d):
         "track":d.get("track"),
         "auto_pct":d.get("auto_pct"),
         "fresh":urgent,
-        "queue_seconds":round(started-v.get("_discovered",started)),
+        "queue_seconds":round(started-v.get("_timing",{}).get("ingest",v.get("_discovered"))) if type(v.get("_timing",{}).get("ingest",v.get("_discovered"))) in (int,float) else None,
+        "stage_timing":{k:t for k,t in (v.get("_timing",{}) | {"attempt":started,"result":now.timestamp()}).items()
+                        if k in ("ingest","brief","details","full","text","shortlist","dot_pending","dot_ready","attempt","result") and type(t) in (float,int)},
         "id": v["id"],
         "name": v["name"],
         "company": v["company"],

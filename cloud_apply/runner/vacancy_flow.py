@@ -68,6 +68,7 @@ def ingest(db, rows, source):
             continue
         data = {k: v[k] for k in FIELDS if k in v}
         data["id"] = int(v["id"])
+        data["_timing"]={"ingest":now}
         if source == "pending" and v.get("desc"):
             data["req"] = v["desc"][:300]
         fresh = source in SOURCES
@@ -101,6 +102,9 @@ def ingest(db, rows, source):
             changed = (data.get("pub") or "") > (prev.get("pub") or "") or data["name"] != prev[
                 "name"
             ]
+            if not changed and isinstance(prev.get("_timing"),dict):
+                data["_timing"]=prev["_timing"]
+                payload=json.dumps(data,ensure_ascii=False)
             if changed and old["stage"] not in ("attempted", "sent", "duplicate"):
                 db.execute(
                     "update jobs set stage='gemini',retry=0,p1=NULL,p2=NULL,office=NULL,score=NULL,reason='',checked=0 where id=?",
@@ -177,8 +181,8 @@ def gate(db, decide, threshold, limit=100, source=None):
                 db.execute("update jobs set retry=? where id=?", (time.time() + 180, v["id"]))
                 continue
             db.execute(
-                "update jobs set p1=?,stage=?,retry=0 where id=?",
-                (p, "details" if p >= threshold else "gemini_no", v["id"]),
+                "update jobs set p1=?,stage=?,retry=0,data=json_set(data,'$._timing.brief',?) where id=?",
+                (p, "details" if p >= threshold else "gemini_no", time.time(), v["id"]),
             )
             good += 1
     return good
@@ -308,10 +312,15 @@ def refresh(v):
         return "manual", v
     area = job["area"]
     formats = job.get("workFormats") or []
-    if area.get("countryIsoCode") != "BY" and "REMOTE" not in formats:
-        return "outside", v
+    # Do not infer incompatibility from missing work-format tags. Decision/text
+    # stages and final review check actual location and schedule from full text.
     company = job.get("company") or {}
     desc = " ".join(html.unescape(re.sub("<[^>]+>", " ", job.get("description") or "")).split())
+    # Only explicit mandatory onsite attendance abroad is rejected before the
+    # textual gates. Tags and ambiguous format alone do not prove a blocker.
+    mandatory_site=re.search(r"(?:только|исключительно)\s+(?:работа\s+)?(?:в офисе|на объекте|на месте)|обязательн\w*\s+(?:личн\w*\s+)?присутствие\s+(?:в офисе|на объекте)|office only|must be on.site",desc,re.I)
+    if area.get("countryIsoCode")!="BY" and mandatory_site:
+        return "outside",v
     if not desc:
         raise ValueError("missing description")
     pub = job.get("publicationTimeIso") or v.get("pub")
@@ -436,6 +445,7 @@ def details(db, w, limit=4, delay=time.sleep, reader=refresh):
             ):
                 stage = "manual"
             with db:
+                v.setdefault("_timing",{})["details"]=time.time()
                 move(db, r["id"], stage, data=json.dumps(v, ensure_ascii=False), checked=time.time())
     return len(rows)
 
@@ -465,7 +475,8 @@ def full_gate(db, w):
             stage = "gpt" if p >= w.DEC_S2 and o < w.DEC_OFFICE else "gemini_full_no"
             if stage=="gpt" and getattr(w,"USE_PRESCORE",False) is True:
                 stage="prescore"
-            move(db, r["id"], stage, p2=p, office=o)
+            v=json.loads(r["data"]);v.setdefault("_timing",{})["full"]=time.time()
+            move(db, r["id"], stage, p2=p, office=o,data=json.dumps(v,ensure_ascii=False))
     return len(rows)
 
 
@@ -494,6 +505,7 @@ def prescore(db,w):
                 continue
             v.pop("_gate_fit",None)
             v["_screened"]=time.time()
+            v.setdefault("_timing",{})["text"]=time.time()
             n+=db.execute("update jobs set stage=?,retry=0,data=? where id=? and stage='prescore' and data=?",
                        ("shortlist" if decision else "pre_no",json.dumps(v,ensure_ascii=False),vid,r["data"])).rowcount
     if not any(x is not None for x in pre.values()):
@@ -525,6 +537,7 @@ def shortlist_tick(db,w):
                 continue
             v.pop("_gate_fit",None)
             v["_screened"]=now
+            v.setdefault("_timing",{})["shortlist"]=now
             check=v.get("_check2") or v.get("_check1") or {}
             reason="gemini_final"
             if stage=="review_needed":
@@ -587,8 +600,8 @@ def review(db, w, model=None):
         moved=0
         with db:
             for v in group:
-                moved+=db.execute("""update jobs set stage='review_needed',reason='dot_final',retry=0
-                     where id=? and stage='gpt' and data=?""",(v["id"],original[v["id"]])).rowcount
+                moved+=db.execute("""update jobs set stage='review_needed',reason='dot_final',retry=0,
+                     data=json_set(data,'$._timing.dot_pending',?) where id=? and stage='gpt' and data=?""",(now,v["id"],original[v["id"]])).rowcount
         return moved
     if (model is None and len(group)<batch and not any(a.is_new(v,now) for v in group)
             and all(now-v.get("_screened",0)<300 for v in group)):
@@ -639,6 +652,7 @@ def reviewed_matches(db, state, candidate):
             continue
         if not 6<=item["score"]<=10 or v.get("_proposal"):
             continue
+        v.setdefault("_timing",{})["dot_ready"]=time.time()
         v["_proposal"]=dict(model=candidate.ROUTE,generator="reviewed",reason="draft",
             reviewed_match=True,**{k:item[k] for k in ("letter","resume","score","track","auto_pct")})
         db.execute("""update jobs set stage='ready',reason='reviewed',score=?,data=?

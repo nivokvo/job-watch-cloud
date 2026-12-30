@@ -6,6 +6,7 @@ import re
 import subprocess
 import tempfile
 import unicodedata
+from employment_letter import genuine_candidate_letter
 from pathlib import Path
 
 import json
@@ -92,7 +93,7 @@ def reviewed_letter(vid, body, resume, vacancy=None):
     item=CONF.get("reviewed_letters",{}).get(str(vid))
     if not item or item.get("expires",0)<=time.time() or resume not in RESUMES:
         return False
-    if not body or item.get("letter")!=body or item.get("resume")!=resume:
+    if not genuine_candidate_letter(body) or item.get("letter")!=body or item.get("resume")!=resume:
         return False
     if vacancy is None:
         return True
@@ -101,6 +102,8 @@ def reviewed_letter(vid, body, resume, vacancy=None):
 
 
 def valid_letter(body, vacancy=None):
+    if not genuine_candidate_letter(body):
+        return False
     if vacancy and isinstance(body,str):
         item=CONF.get("reviewed_letters",{}).get(str(vacancy.get("id")),{})
         if reviewed_letter(vacancy.get("id"),body,item.get("resume"),vacancy):
