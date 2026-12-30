@@ -581,6 +581,15 @@ def review(db, w, model=None):
                 group.append(v)
     if not group:
         return 0
+    # Opt-in: use the already-reviewed-letter route instead of spending the
+    # final ChatGPT/Codex model quota. Never generate or promote a proposal here.
+    if model is None and getattr(w,"DOT_FINAL_REVIEW",False) is True:
+        moved=0
+        with db:
+            for v in group:
+                moved+=db.execute("""update jobs set stage='review_needed',reason='dot_final',retry=0
+                     where id=? and stage='gpt' and data=?""",(v["id"],original[v["id"]])).rowcount
+        return moved
     if (model is None and len(group)<batch and not any(a.is_new(v,now) for v in group)
             and all(now-v.get("_screened",0)<300 for v in group)):
         return 0

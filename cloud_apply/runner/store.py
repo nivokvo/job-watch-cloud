@@ -1,5 +1,5 @@
 """Private state. Never include a service response, credentials or job details in CI logs."""
-import json, os, urllib.request, time
+import json, os, urllib.request, time, re
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 
@@ -33,3 +33,19 @@ class Store:
 
     def control(self, **props):
         return json.loads(self.request("control", json.dumps(props).encode() if props else None))
+
+    @staticmethod
+    def review_path(rid):
+        if not isinstance(rid,str) or not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",rid):
+            raise ValueError("invalid review id")
+        return "review-inbox/"+rid
+
+    def list_reviews(self):
+        return json.loads(self.request("review-inbox",method="GET"))["items"]
+
+    def read_review(self,rid):
+        # AES-GCM associated data binds ciphertext to its exact inbox pathname.
+        return json.loads(self.get(self.review_path(rid)))
+
+    def ack_review(self,rid):
+        return json.loads(self.request(self.review_path(rid),method="DELETE")).get("ok") is True

@@ -15,6 +15,7 @@ import browser
 import candidate
 import core
 import vacancy_flow as flow
+import review_inbox
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 import pick
@@ -22,6 +23,8 @@ import pick
 DEC_S1, DEC_S2, DEC_OFFICE = 0.008, 0.008, 0.9
 AUTO_APPLY = True
 USE_PRESCORE = True
+# Explicit opt-in via non-secret workflow variable, never a private-config PUT.
+DOT_FINAL_REVIEW = os.environ.get("DOT_FINAL_REVIEW") == "1"
 GAP_MIN, GAP_MAX, APPLY_PER_DAY = 180, 480, 180
 SKIP_COMPANY = core.CONF["SKIP_COMPANY"]
 APPLIED, NEGOTIATIONS = "applied.jsonl", "negotiations.json"
@@ -30,6 +33,7 @@ STATUS = {}
 USAGE_BASE={}
 COUNTERS=("backup","preferred","input_tokens","cached_input_tokens","output_tokens","reasoning_output_tokens","letters")
 DB = None
+REVIEW_TRACKED = {}
 
 
 def rejected():
@@ -85,6 +89,9 @@ def checkpoint(db):
         DB.put("queue",gzip.compress(copy.serialize(),compresslevel=3))
     save_state()
     DB.put("login",Path("login.json").read_bytes())
+    # Only acknowledge review delivery after successful durable queue+state save.
+    if DOT_FINAL_REVIEW and REVIEW_TRACKED:
+        STATUS["review_inbox_acked"]=STATUS.get("review_inbox_acked",0)+review_inbox.ack_after_checkpoint(DB,db,REVIEW_TRACKED)
 
 
 def progress(db):
@@ -128,16 +135,17 @@ def run(store):
         core.tg("На rabota.by появилась капча. Отправка приостановлена, очередь сохранена." if status=="captcha" else "Облачные отклики остановлены. Площадка не подтвердила вход.")
         return
     store.put("login",Path("login.json").read_bytes())
-    original=candidate.pi_chatgpt
-    def score(*args,**kwargs):
-        before=Path("pi/auth.json").read_bytes()
-        try:
-            return original(*args,**kwargs)
-        finally:
-            after=Path("pi/auth.json").read_bytes()
-            if before!=after:
-                store.put("oauth",after)
-    candidate.pi_chatgpt=score
+    if not DOT_FINAL_REVIEW:
+        original=candidate.pi_chatgpt
+        def score(*args,**kwargs):
+            before=Path("pi/auth.json").read_bytes()
+            try:
+                return original(*args,**kwargs)
+            finally:
+                after=Path("pi/auth.json").read_bytes()
+                if before!=after:
+                    store.put("oauth",after)
+        candidate.pi_chatgpt=score
     with flow.database() as db:
         candidate.RETRY_AT=flow.get(db,"preferred_retry",0)
         previous=flow.get(db,"accounting")
@@ -172,6 +180,14 @@ def run(store):
                     (json_extract(data,'$._gemini.a')>=7 or json_extract(data,'$._gemini.auto')>=80)))""")
                 flow.put(db,"verified_fit_v1",True)
             flow.reconsider(db,state["attempts"])
+            if DOT_FINAL_REVIEW:
+                merged,tracked,summary=review_inbox.restore(store,db,state,candidate.CONF,candidate.RESUMES)
+                STATUS["review_inbox"]=summary
+                if tracked:
+                    # `private.json` is the run's TemporaryDirectory copy, not
+                    # durable private config. The browser subprocess needs the same review.
+                    review_inbox.write_run_config(candidate.CONF,merged)
+                    REVIEW_TRACKED.update(tracked)
             flow.reviewed_matches(db,state,candidate)
     a.LIVE.write_text("applications-only")
     me=sys.modules[__name__]

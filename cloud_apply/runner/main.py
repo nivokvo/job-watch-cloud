@@ -8,12 +8,17 @@ from pathlib import Path
 from store import Store
 
 
+def dot_mode():
+    return os.environ.get("DOT_FINAL_REVIEW") == "1"
+
+
 def restore(store):
     Path("private.json").write_bytes(store.get("private"))
     conf = json.loads(Path("private.json").read_text())
     Path("gemini.env").write_text("".join(f"{k}={v}\n" for k,v in conf["keys"].items()))
-    Path("pi").mkdir(mode=0o700)
-    Path("pi/auth.json").write_bytes(store.get("oauth"))
+    if not dot_mode():
+        Path("pi").mkdir(mode=0o700)
+        Path("pi/auth.json").write_bytes(store.get("oauth"))
     Path("login.json").write_bytes(store.get("login"))
     state = json.loads(gzip.decompress(store.get("state")))
     for name in ("applications.json","applied.jsonl","negotiations.json","rejected.json"):
@@ -27,12 +32,16 @@ def dry_run(store):
     with flow.database() as db:
         assert flow.get(db,"seeded") and db.execute("pragma quick_check").fetchone()[0]=="ok"
     print("Queue ready")
-    for step, check in [
+    checks=[
         ("Profile", lambda: browser.check()),
         ("Search", lambda: "ready" if flow.search("BY",0)[0] else "empty"),
         ("Decision", lambda: "ready" if core.dec_gate([dict(id=1,name="Python Intern")]) else "empty"),
-        ("Scoring", lambda: "ready" if candidate.ask(["id=0 Python Intern, remote, 15 hours per week"],candidate.CONF["SCORE_PROMPT"],candidate.RATING_SCHEMA)[0] else "empty"),
-    ]:
+    ]
+    if dot_mode():
+        checks.append(("Dot review inbox",lambda: "ready" if isinstance(store.list_reviews(),list) else "unavailable"))
+    else:
+        checks.append(("Scoring", lambda: "ready" if candidate.ask(["id=0 Python Intern, remote, 15 hours per week"],candidate.CONF["SCORE_PROMPT"],candidate.RATING_SCHEMA)[0] else "empty"))
+    for step, check in checks:
         try:
             status=check()
         except Exception as exc:
@@ -52,7 +61,7 @@ def main():
         os.chdir(folder)
         restore(store)
         import candidate
-        candidate.BACKUP_AUTH=import_auth
+        candidate.BACKUP_AUTH=None if dot_mode() else import_auth
         if os.environ.get("CHECK_ONLY") != "false":
             dry_run(store)
         else:
