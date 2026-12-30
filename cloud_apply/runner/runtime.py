@@ -152,7 +152,7 @@ def progress(db):
     DB.put("health",json.dumps(STATUS).encode())
 
 
-def run(store):
+def run(store,*,event_token=None):
     global DB,SIGNAL_WORKER
     DB=store
     if not store.control().get("live"):
@@ -228,9 +228,9 @@ def run(store):
     a.LIVE.write_text("applications-only")
     me=sys.modules[__name__]
     stop=threading.Event()
-    shortlist_dirty=threading.Event()
-    if DOT_FINAL_REVIEW and os.environ.get("DOT_EVENT_GITHUB_TOKEN"):
-        SIGNAL_WORKER=review_signal.SignalWorker(flow.database,lambda stats:STATUS.update(dot_event=stats))
+    if DOT_FINAL_REVIEW and event_token:
+        SIGNAL_WORKER=review_signal.SignalWorker(flow.database,
+            lambda stats:STATUS.update(dot_event=stats),github=review_signal.Github(event_token))
     def task(fn,period):
         with flow.database() as db:
             while not stop.is_set():
@@ -238,8 +238,6 @@ def run(store):
                 delay=period
                 try:
                     done=fn(db,me)
-                    if DOT_FINAL_REVIEW and done and fn in (flow.review,flow.shortlist_tick):
-                        shortlist_dirty.set()
                     if fn is flow.prescore:
                         STATUS["prescored"]=STATUS.get("prescored",0)+done
                     if fn is flow.review:
@@ -296,11 +294,9 @@ def run(store):
                         STATUS["review_inbox"]={"error":"inbox_unavailable"}
                         dot_poll_period=120
                     last_dot_poll=now
-                if DOT_FINAL_REVIEW and (now-last_dot_publish>=60 or
-                        shortlist_dirty.is_set() and now-last_dot_publish>=5):
-                    # Publish promptly after final review, with existing periodic
-                    # fallback. Limit repeated updates; sender cadence unchanged.
-                    shortlist_dirty.clear()
+                if DOT_FINAL_REVIEW and now-last_dot_publish>=60:
+                    # Preserve the existing publication cadence. The event is
+                    # an asynchronous notification after successful publication.
                     publish_dot_shortlist(db,state)
                     last_dot_publish=now
                 before=len(state["attempts"])

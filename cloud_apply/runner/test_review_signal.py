@@ -104,3 +104,76 @@ with tempfile.TemporaryDirectory() as td:
         released.set();worker.close();worker.thread.join(timeout=3);main.close()
 assert not worker.thread.is_alive()
 print('PASS: expected owner only; stalled transport does not block actual runtime publish callback or sender DB')
+
+# Only the event sender gets the configured token, never browser/restore/curl
+# subprocess environments. Neither dry-run nor applicant/model path receives it.
+import sys
+import os
+from unittest.mock import patch
+from types import SimpleNamespace
+# CI runs without cryptography or browser dependencies; the actual Store and
+# runtime are not part of this credential-boundary test.
+with patch.dict(sys.modules,{"store":SimpleNamespace(Store=object)}):
+    import main as entry
+cwd=Path.cwd()
+calls=[]
+marker="MOCK_SIGNAL_TOKEN_NOT_A_SECRET"
+def no_env():
+    assert "DOT_EVENT_GITHUB_TOKEN" not in os.environ
+def fake_run(store,*,event_token=None):
+    no_env()
+    assert event_token==marker
+    calls.append("live-mock")
+def fake_dry(store):
+    no_env()
+    calls.append("dry-mock")
+fake_modules={"candidate":SimpleNamespace(BACKUP_AUTH=None),
+              "runtime":SimpleNamespace(run=fake_run)}
+for mode in ("false","true"):
+    try:
+        with patch.dict(os.environ,{"ASTRA_STORE":"{}","DOT_FINAL_REVIEW":"1",
+            "DOT_EVENT_GITHUB_TOKEN":marker,"CHECK_ONLY":mode},clear=True), \
+            patch.dict(sys.modules,fake_modules), \
+            patch.object(entry,"Store",lambda config: object()), \
+            patch.object(entry,"restore",lambda store:no_env()), \
+            patch.object(entry,"dry_run",fake_dry):
+            entry.main()
+    finally:os.chdir(cwd)
+assert calls==["live-mock","dry-mock"]
+print("PASS: scoped event secret is popped before restoring state or invoking any other subprocess")
+
+# Exercise the exact publication condition and callback from runtime against
+# the real SQLite shortlist fixture. Broken transport must NOT prevent the
+# 60-second polling fallback or alter the list it serves to Dot.
+source=Path(__file__).with_name("runtime.py").read_text()
+tree=ast.parse(source)
+publish_fn=next(n for n in tree.body if isinstance(n,ast.FunctionDef)
+                and n.name=="publish_dot_shortlist")
+periodic_if=next(n for n in ast.walk(tree) if isinstance(n,ast.If)
+    and "last_dot_publish" in ast.unparse(n.test)
+    and "publish_dot_shortlist" in ast.unparse(n))
+published=[]
+class PollStore:
+    def publish_shortlist(self,payload,generated):
+        published.append(payload)
+class BrokenSignal:
+    def offer(self,candidates):
+        raise OSError("simulated connector outage")
+ns=dict(SIGNAL_WORKER=BrokenSignal(),STATUS={},DB=PollStore(),sys=sys,
+        __name__=__name__,a=SimpleNamespace(prior=lambda *_:(set(),[],set())),
+        review_inbox=review_inbox,DOT_FINAL_REVIEW=True,db=q,state={"attempts":{}},
+        last_dot_publish=0)
+exec(compile(ast.Module(body=[publish_fn],type_ignores=[]),"publish-test","exec"),ns)
+tick=compile(ast.Module(body=[periodic_if],type_ignores=[]),"fallback-test","exec")
+for t,count in ((59,0),(60,1),(119,1),(120,2)):
+    ns["now"]=t
+    exec(tick,ns)
+    assert len(published)==count
+assert all(x["candidates"][0]["vacancy"]["id"]==5 for x in published)
+assert ns["STATUS"]["dot_event"]=={"status":"unavailable"}
+assert ns["STATUS"]["dot_shortlist_count"]==1 and "dot_shortlist_error" not in ns["STATUS"]
+ns["SIGNAL_WORKER"]=None
+ns["now"]=180
+exec(tick,ns)
+assert len(published)==3 and ns["STATUS"]["dot_event"]["status"]=="disabled"
+print("PASS: actual 60s publication fallback, same SQLite candidate, GitHub outage/disabled cannot affect shortlist")

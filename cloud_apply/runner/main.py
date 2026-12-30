@@ -57,6 +57,7 @@ def main():
     os.umask(0o077)
     store=Store(json.loads(os.environ.pop("ASTRA_STORE")))
     import_auth=os.environ.pop("JOB_CHATGPT_BACKUP",None)
+    event_token=os.environ.pop("DOT_EVENT_GITHUB_TOKEN",None)
     with tempfile.TemporaryDirectory() as folder:
         os.chdir(folder)
         restore(store)
@@ -66,7 +67,7 @@ def main():
             dry_run(store)
         else:
             import runtime
-            runtime.run(store)
+            runtime.run(store,event_token=event_token)
 
 
 if __name__=="__main__":
