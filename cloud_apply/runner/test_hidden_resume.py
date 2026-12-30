@@ -30,18 +30,44 @@ class Locator:
     def inner_text(self): return self.value
     def click(self): raise AssertionError('no submit or visibility click permitted')
 
+class Titles:
+    def __init__(self, page): self.page=page
+    @property
+    def first(self):
+        title=Locator(self.page.title)
+        title.click=lambda: setattr(self.page,'expanded',True)
+        return title
+    def count(self): return 2 if self.page.expanded and self.page.can_select else 1
+    def nth(self,i):
+        assert i==1
+        title=Locator(RESUME)
+        def select():
+            self.page.title=RESUME
+            self.page.expanded=False
+            if self.page.selection_write: self.page.listen(SimpleNamespace(method='POST'))
+            if self.page.warning_disappears: self.page.warning=False
+        title.click=select
+        return title
+
 class Page:
-    def __init__(self, title=RESUME):
+    def __init__(self,title=RESUME,can_select=False,selection_write=False,warning_disappears=False):
         self.url = browser.BASE + '/vacancy/' + VID
         self.title = title
         self.listen = None
+        self.expanded=False
+        self.can_select=can_select
+        self.selection_write=selection_write
+        self.warning_disappears=warning_disappears
+        self.warning=True
     def on(self, name, fn):
         assert name == 'request'
         self.listen = fn
     def locator(self, selector):
-        if 'resume-title' in selector: return Locator(self.title)
-        if 'hidden-resume-warning' in selector or 'vacancy-response-submit-popup' in selector: return Locator()
+        if 'resume-title' in selector: return Titles(self)
+        if 'hidden-resume-warning' in selector: return Locator(visible=self.warning)
+        if 'vacancy-response-submit-popup' in selector: return Locator()
         raise AssertionError(selector)
+    def wait_for_timeout(self, _): pass
     def inner_text(self, _): return 'fixture vacancy popup'
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -52,8 +78,8 @@ with tempfile.TemporaryDirectory() as tmp:
     import applications as a
     import review_inbox
 
-    def response(title=RESUME, write=False):
-        page=Page(title)
+    def response(title=RESUME, write=False, **options):
+        page=Page(title, **options)
         ctx=SimpleNamespace(new_page=lambda:page, close=lambda:None)
         def popup(p, vid):
             assert vid==VID
@@ -71,6 +97,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert hidden == {'ok':False,'reason':'resume_hidden_for_employer','pre_submit':{
         'proof':'hidden_warning_no_write_v1','vacancy':VID,'resume':RESUME}}
     assert 'pre_submit' not in response('other-resume')
+    assert response('other-resume',can_select=True)==hidden
+    assert 'pre_submit' not in response('other-resume',can_select=True,selection_write=True)
+    assert 'pre_submit' not in response('other-resume',can_select=True,warning_disappears=True)
     assert 'pre_submit' not in response(write=True)
     assert 'needs_visibility' in review_inbox.TERMINAL
 

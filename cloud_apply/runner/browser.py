@@ -68,6 +68,16 @@ def open_popup(page, vid):
     return "popup"
 
 
+def visible_unsent_popup(page, vid):
+    titles = page.locator('[data-qa="resume-title"]')
+    form = page.locator('[data-qa="vacancy-response-submit-popup"]')
+    url = page.url.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    return (url == f"{BASE}/vacancy/{vid}"
+            and titles.count() and titles.first.is_visible()
+            and form.count() and form.first.is_visible()
+            and "Вы откликнулись" not in page.inner_text("body"))
+
+
 def hidden_resume_result(page, vid, resume, writes):
     """Only attest the exact vacancy and selected resume in an unsent popup.
 
@@ -75,14 +85,8 @@ def hidden_resume_result(page, vid, resume, writes):
     occurred on this page, or the form/resume cannot be corroborated.
     """
     result = dict(ok=False, reason="resume_hidden_for_employer")
-    titles = page.locator('[data-qa="resume-title"]')
-    form = page.locator('[data-qa="vacancy-response-submit-popup"]')
-    url = page.url.split("?", 1)[0].split("#", 1)[0].rstrip("/")
-    if (not writes and url == f"{BASE}/vacancy/{vid}"
-            and titles.count() and titles.first.is_visible()
-            and titles.first.inner_text().strip() == resume
-            and form.count() and form.first.is_visible()
-            and "Вы откликнулись" not in page.inner_text("body")
+    if (not writes and visible_unsent_popup(page, vid)
+            and page.locator('[data-qa="resume-title"]').first.inner_text().strip() == resume
             and page.locator('[data-qa="hidden-resume-warning"]').is_visible()):
         result["pre_submit"] = {"proof": "hidden_warning_no_write_v1",
                                 "vacancy": str(vid), "resume": resume}
@@ -144,6 +148,14 @@ def apply(vid, resume, letter):
             if state!="popup":
                 return out(ok=False,reason=state)
             if page.locator('[data-qa="hidden-resume-warning"]').is_visible():
+                result = hidden_resume_result(page, vid, resume, writes)
+                if ("pre_submit" in result or writes or not visible_unsent_popup(page, vid)):
+                    return out(**result)
+                # The default may be another resume (e.g. CRM); select only the
+                # explicitly requested resume in the existing unsent form.
+                # A warning at entry never authorizes pressing the submit button.
+                if not choose_resume(page, resume) or writes:
+                    return out(**result)
                 return out(**hidden_resume_result(page, vid, resume, writes))
             if resume and not choose_resume(page, resume):
                 return out(ok=False, reason="resume_not_found")
