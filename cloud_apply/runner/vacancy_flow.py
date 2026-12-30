@@ -108,7 +108,7 @@ def ingest(db, rows, source):
             if not changed and isinstance(prev.get("_timing"),dict):
                 data["_timing"]=prev["_timing"]
                 payload=json.dumps(data,ensure_ascii=False)
-            if changed and old["stage"] not in ("attempted", "sent", "duplicate"):
+            if changed and old["stage"] not in ("attempted", "sent", "duplicate", "needs_visibility"):
                 db.execute(
                     "update jobs set stage='gemini',retry=0,p1=NULL,p2=NULL,office=NULL,score=NULL,reason='',checked=0 where id=?",
                     (data["id"],),
@@ -803,14 +803,15 @@ def send_next(db, w, state, reader=refresh):
         with db:
             move(db, r["id"], "manual", "ineligible")
         return
-    a.submit(w, state, current, d)
+    outcome = a.submit(w, state, current, d)
     if vid in state["attempts"]:
         with db:
             move(
                 db,
                 r["id"],
-                "sent" if state.get("last_success") == vid else "attempted",
-                state.get("paused", ""),
+                "sent" if state.get("last_success") == vid else
+                "needs_visibility" if outcome == "needs_visibility" else "attempted",
+                "resume_hidden_for_employer" if outcome == "needs_visibility" else state.get("paused", ""),
             )
 
 

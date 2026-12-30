@@ -68,6 +68,27 @@ def open_popup(page, vid):
     return "popup"
 
 
+def hidden_resume_result(page, vid, resume, writes):
+    """Only attest the exact vacancy and selected resume in an unsent popup.
+
+    Keep the old conservative result if any potentially mutating request has
+    occurred on this page, or the form/resume cannot be corroborated.
+    """
+    result = dict(ok=False, reason="resume_hidden_for_employer")
+    titles = page.locator('[data-qa="resume-title"]')
+    form = page.locator('[data-qa="vacancy-response-submit-popup"]')
+    url = page.url.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    if (not writes and url == f"{BASE}/vacancy/{vid}"
+            and titles.count() and titles.first.is_visible()
+            and titles.first.inner_text().strip() == resume
+            and form.count() and form.first.is_visible()
+            and "Вы откликнулись" not in page.inner_text("body")
+            and page.locator('[data-qa="hidden-resume-warning"]').is_visible()):
+        result["pre_submit"] = {"proof": "hidden_warning_no_write_v1",
+                                "vacancy": str(vid), "resume": resume}
+    return result
+
+
 def choose_resume(page, title):
     titles = page.locator('[data-qa="resume-title"]')
     if titles.first.inner_text().strip() == title:
@@ -113,13 +134,22 @@ def apply(vid, resume, letter):
             status=profile_status(ctx)
             if status!="ready":
                 return out(ok=False,reason=status)
+            # Passive observation only. Do not visit settings or alter visibility.
+            writes = []
+            def observe(request):
+                if request.method.upper() not in ("GET", "HEAD", "OPTIONS"):
+                    writes.append(True)
+            page.on("request", observe)
             state=open_popup(page,vid)
             if state!="popup":
                 return out(ok=False,reason=state)
             if page.locator('[data-qa="hidden-resume-warning"]').is_visible():
-                return out(ok=False, reason="resume_hidden_for_employer")
+                return out(**hidden_resume_result(page, vid, resume, writes))
             if resume and not choose_resume(page, resume):
                 return out(ok=False, reason="resume_not_found")
+            # The chosen resume may have a different visibility restriction.
+            if page.locator('[data-qa="hidden-resume-warning"]').is_visible():
+                return out(**hidden_resume_result(page, vid, resume, writes))
             # когда письмо необязательное, поле прячется за кнопкой «Добавить сопроводительное»
             for qa in ("add-cover-letter", "vacancy-response-letter-toggle"):
                 toggle = page.locator(f'[data-qa="{qa}"]')

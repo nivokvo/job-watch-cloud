@@ -9,7 +9,7 @@ from pathlib import Path
 from employment_letter import genuine_candidate_letter
 
 UUID=re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z')
-TERMINAL=frozenset(('sent','attempted','duplicate','manual','closed','outside','restricted'))
+TERMINAL=frozenset(('sent','attempted','needs_visibility','duplicate','manual','closed','outside','restricted'))
 ENTRY_KEYS=frozenset(('name','company','desc','letter','resume','score','track','auto_pct','expires'))
 
 

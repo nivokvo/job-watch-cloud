@@ -180,6 +180,15 @@ def submit(w, state, v, d):
         "letter_not_filled",
     ):
         reason = "" if ok else "unconfirmed"
+    # An untrusted reason string alone is not proof of no submit. Only the
+    # browser's exact pre-submit marker, matching this reservation, is eligible.
+    visibility_hold = (
+        reason == "resume_hidden_for_employer"
+        and result.get("ok") is False
+        and result.get("pre_submit") == {"proof": "hidden_warning_no_write_v1",
+                                          "vacancy": vid, "resume": d["resume"]}
+        and str(v.get("employer", "")).isdecimal()
+    )
     now = dt.datetime.now()
     # Keep the interval from the browser result, including across restarts.
     if urgent:
@@ -207,12 +216,18 @@ def submit(w, state, v, d):
         "label": result.get("label", ""),
         "letter_sent": ok,
     }
+    if visibility_hold:
+        row["visibility_hold"] = {"vacancy": vid, "employer": str(v["employer"]),
+                                  "reason": "needs_visibility"}
+        # Never release the reservation, even when no-submit is attested.
+        # A future human-approved, freshly verified recovery is a separate task.
+        state.setdefault("visibility_holds", {})[vid] = row["visibility_hold"]
     with open(w.APPLIED, "a") as out:
         out.write(json.dumps(row, ensure_ascii=False) + "\n")
     w.log("автоотклик", vid, {k: row[k] for k in ("ok", "reason", "label", "letter_sent")})
     state["paused"] = (
         reason
-        if reason
+        if not visibility_hold and reason
         in (
             "http_403",
             "captcha",
@@ -242,6 +257,7 @@ def submit(w, state, v, d):
             "sent-" + str(now.date()),
             "Первый подтверждённый отклик за сегодня · " + w.vac_line(v),
         )
+    return "needs_visibility" if visibility_hold else None
 
 
 def tick(w, state):
