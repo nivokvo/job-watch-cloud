@@ -1,0 +1,42 @@
+name: Dot event transport smoke
+on:
+  push:
+    branches:
+      - dot/event-smoke-20261230-abafbc
+    paths:
+      - .github/workflows/dot-event-smoke.yml
+permissions:
+  contents: read
+concurrency:
+  group: dot-event-smoke-20261230-abafbc
+  cancel-in-progress: false
+jobs:
+  isolated:
+    if: github.repository == 'nivokvo/job-watch-cloud' && github.actor == 'nivokvo' && github.ref == 'refs/heads/dot/event-smoke-20261230-abafbc' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Send exactly one synthetic opaque identifier
+        env:
+          DOT_EVENT_GITHUB_TOKEN: ${{ secrets.DOT_EVENT_GITHUB_TOKEN }}
+        run: |
+          python3 -B - <<'PY'
+          import hashlib
+          import os
+          import sqlite3
+          import sys
+          sys.path.insert(0, "cloud_apply/runner")
+          import review_signal
+          if not os.environ.get("DOT_EVENT_GITHUB_TOKEN"):
+              raise SystemExit("missing scoped secret")
+          identifier = hashlib.sha256(b"dot-runtime-smoke:abafbc7c2ca34e428c6a981afa05bae0").hexdigest()
+          with sqlite3.connect(":memory:") as db:
+              db.execute("CREATE TABLE meta(k TEXT PRIMARY KEY, value TEXT NOT NULL)")
+              result = review_signal.notify_ids(db, {identifier})
+          print("status=" + str(result.get("status")) + " new=" + str(result.get("new")))
+          if result != {"status": "sent", "new": 1}:
+              raise SystemExit("single initial smoke was not confirmed")
+          PY
