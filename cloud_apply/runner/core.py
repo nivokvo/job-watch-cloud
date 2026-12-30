@@ -35,6 +35,17 @@ DEC_KEYS="gemini.env"
 # the feeds still receive Decision 2 first. Missing tags are not a negative fact.
 FORMAT_POLICY=" Уточнение кандидата: полная удалёнка или гибрид в Минске, если совместим с учёбой; частичная занятость, проектные задачи в рамках трудоустройства или работы в команде и стажировки подходят; разовый коммерческий заказ не подходит. Не считай отсутствие тега REMOTE или странное название отказом: оцени реальные обязанности, график и место из текста. Вне Минска обязательное присутствие — препятствие; неопределённые условия не означают запрет."
 OFFICE_POLICY=" Считай высоким офисный риск только при явно обязательном присутствии вне Минска или графике/присутствии, несовместимом с учёбой. Гибрид в Минске с гибким режимом не блокер; отсутствие REMOTE не подтверждает офис."
+# Latest verified applicant facts, already present in the tracked profile/proofs.
+# Only this compact update travels in existing model requests; no additional calls.
+EXPERIENCE_CONTEXT=(" Актуальное уточнение профиля (при расхождении с прежним текстом используй его): "
+    "студент, занимается IT-разработкой с июня 2024 года; есть коммерческие заказы для трёх клиентов "
+    "(служба контроля звонков, ML-модель, сайт). Подтверждены Python, JavaScript/TypeScript, SQL, API, "
+    "Linux, тестирование, работа по ТЗ и архитектура. Общий опыт не доказывает непрерывный узкопрофильный "
+    "стаж, senior-уровень, редкую технологию или квалификацию. Название middle/senior/lead и общие теги "
+    "стажа сами по себе не блокер. Проверяй конкретные обязательные требования по тексту и подтверждённым "
+    "фактам; недоказанный обязательный специализированный стаж, технология, степень или квалификация "
+    "не считаются выполненными; укажи дословное требование и оставь на проверку. Опыт как плюс не обязателен. "
+    "Это уточнение не отменяет график, Беларусь, безопасность, договорные условия и остальные жёсткие ограничения.")
 
 def _gate_line(v, full):
     head = (f"«{v['name']}» | {v.get('company', '')} | {v.get('area', '')} | " +
@@ -63,7 +74,7 @@ def _decision_batch(vs, full, key):
             questions[f"b{v['id']}"] = {"type":"noul","instructions":
                 "Составляют ли основную часть работы повторяемые операции над данными, файлами или документами с проверяемым результатом, которые кандидат сможет автоматизировать даже вне ИТ? "+line}
             questions[f"o{v['id']}"] = {"type":"noul","instructions":GATE_QO+OFFICE_POLICY+line}
-    body=json.dumps({"model":"gemini-decision-2","input":GATE_PROFILE,"questions":questions},ensure_ascii=False)
+    body=json.dumps({"model":"gemini-decision-2","input":GATE_PROFILE+EXPERIENCE_CONTEXT,"questions":questions},ensure_ascii=False)
     answers=_request_decision(body,key)
     scores={k:float(v["noul"]) for k,v in answers.items() if k in questions}
     return {int(k[1:]): ({"fit":max(val,scores["b"+k[1:]]),"office":scores.get("o"+k[1:])} if full else val)
@@ -163,7 +174,7 @@ _TEXT_SCHEMA={
 
 def _text_batch(vs,key,*,recheck=False,final=False):
     schema=_TEXT_SCHEMA
-    prompt=CONF["MIDDLE_PROMPT"]+FORMAT_POLICY
+    prompt=CONF["MIDDLE_PROMPT"]+FORMAT_POLICY+EXPERIENCE_CONTEXT
     if final:
         from shortlist import RULES, AUDIT
         schema=json.loads(json.dumps(schema))
