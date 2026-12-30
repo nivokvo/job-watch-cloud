@@ -53,3 +53,54 @@ assert order==['publish']; order.clear()
 assert review_inbox.publish_shortlist(Store(False),q,{'attempts':{}},set(),now=NOW,notify=lambda rows:order.append('notify'))==1
 assert order==['publish','notify']
 print('PASS: event only after successful shortlist publish; missing token safe no-op')
+
+# Only confirmed GitHub owner can acknowledge a signal, including POST result.
+g=signal.Github('MOCK_NOT_A_SECRET')
+body=signal.PREFIX+'a'*64
+foreign=signal.PREFIX+'b'*64
+g.request=lambda method,query='',body=None:(200,[{'user':{'login':'someone-else'},'body':foreign},{'user':{'login':'nivokvo'},'body':globals()['body']},{'body':foreign}], '')
+assert g.recent(NOW)=={'a'*64}
+g.request=lambda method,query='',body=None:(201,{'user':{'login':'wrong'},'body':body,'id':12},'')
+assert not g.send(body)
+g.request=lambda method,query='',body=None:(201,{'user':{'login':'nivokvo'},'body':body,'id':12},'')
+assert g.send(body)
+
+# The actual runtime callback offers to an independent thread only after
+# publishing succeeds. Simulate a stalled remote transport; sender-thread SQL
+# must continue immediately with no shared connection or held transaction.
+import tempfile,threading,ast
+from pathlib import Path
+from types import SimpleNamespace
+started=threading.Event();released=threading.Event();reported=threading.Event();reports=[]
+class Stalled(Fake):
+    def recent(self,now):
+        started.set()
+        assert released.wait(5)
+        return super().recent(now)
+with tempfile.TemporaryDirectory() as td:
+    path=Path(td)/'test.sqlite3'; main=flow.database(path)
+    worker=signal.SignalWorker(lambda:flow.database(path),lambda r:(reports.append(r),reported.set()),github=Stalled())
+    try:
+        start=time.monotonic();worker.offer([candidate(7)])
+        assert started.wait(1)
+        assert time.monotonic()-start<1
+        # New offer and normal sender DB writes during the blocked transport.
+        worker.offer([candidate(8)])
+        with main:flow.put(main,'mock_sender','unblocked')
+        assert flow.get(main,'mock_sender')=='unblocked'
+        assert time.monotonic()-start<1 and not reported.is_set()
+        # Same actual runtime publish callback; no I/O runs on this thread.
+        source=Path(__file__).with_name('runtime.py').read_text()
+        fn=next(x for x in ast.parse(source).body if isinstance(x,ast.FunctionDef) and x.name=='publish_dot_shortlist')
+        class Store:
+            def publish_shortlist(self,*args,**kwargs):pass
+        ns=dict(SIGNAL_WORKER=worker,STATUS={},DB=Store(),sys=__import__('sys'),__name__=__name__,a=SimpleNamespace(prior=lambda *_:(set(),[],set())),review_inbox=SimpleNamespace(publish_shortlist=lambda *args,notify=None:notify([candidate(9)]) or 1))
+        exec(compile(ast.Module(body=[fn],type_ignores=[]),'publish-test','exec'),ns)
+        ns['publish_dot_shortlist'](main,{})
+        assert ns['STATUS']['dot_shortlist_count']==1 and not reported.is_set()
+        assert time.monotonic()-start<1
+        released.set();assert reported.wait(2)
+    finally:
+        released.set();worker.close();worker.thread.join(timeout=3);main.close()
+assert not worker.thread.is_alive()
+print('PASS: expected owner only; stalled transport does not block actual runtime publish callback or sender DB')
