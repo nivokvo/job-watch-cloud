@@ -301,6 +301,30 @@ def scan(db, src, fetch=search, delay=time.sleep):
     return added, page, total
 
 
+
+# Conservative textual exception to the clear mandatory-onsite blocker. Only
+# negation attached to the relevant phrase or an explicit remote alternative
+# qualifies; an unrelated «опыт не требуется» never changes the result.
+_MANDATORY_SITE = re.compile(r"(?:только|исключительно)\s+(?:работа\s+)?(?:в офисе|на объекте|на месте)|обязательн\w*\s+(?:личн\w*\s+)?присутствие\s+(?:в офисе|на объекте)|office only|must be on.site",re.I)
+_NEG_BEFORE = re.compile(r"(?:\bне\s+(?:(?:требуется|нужно|обязательно|предусмотрено|предполагается)\s+)?|\bнет\s+|\bnot\s+)$",re.I)
+_NEG_AFTER = re.compile(r"^\s*(?:[,–—-]\s*)?(?:не\s+(?:требуется|обязательно|нужно|предусмотрено|предполагается|является\s+обязательным)|is\s+not\s+required)",re.I)
+_REMOTE_ALTERNATIVE = re.compile(r"\b(?:возмож\w*|допуска\w*|разреш\w*)\s+(?:также\s+)?(?:работать\s+)?(?:удал[её]н\w*|дистанцион\w*|гибрид\w*)|\b(?:можно|можете)\s+(?:частично\s+)?(?:работать\s+)?(?:удал[её]нно|дистанционно)|(?:удал[её]н\w*|дистанцион\w*|гибрид\w*)\s+(?:работа\s+)?(?:возмож\w*|допуска\w*|разреш\w*)|(?:remote|hybrid)\s+(?:work\s+)?(?:is\s+)?(?:allowed|available|possible)",re.I)
+
+
+def mandatory_abroad_site(desc,country):
+    if not country or country=='BY':return False
+    matches=list(_MANDATORY_SITE.finditer(desc))
+    if not matches:return False
+    positive=[m for m in matches if not _NEG_BEFORE.search(desc[max(0,m.start()-45):m.start()])
+              and not _NEG_AFTER.search(desc[m.end():m.end()+45])]
+    if not positive:return False
+    # A positive contradictory alternative warrants full Decision, not safety
+    # bypass. Guard local negation such as «не допускается удалёнка».
+    for alt in _REMOTE_ALTERNATIVE.finditer(desc):
+        if not _NEG_BEFORE.search(desc[max(0,alt.start()-45):alt.start()]) and not _NEG_AFTER.search(desc[alt.end():alt.end()+45]):
+            return False
+    return True
+
 def refresh(v):
     raw = public("vacancy/" + str(int(v["id"])))
     if raw is None:
@@ -319,14 +343,9 @@ def refresh(v):
     # stages and final review check actual location and schedule from full text.
     company = job.get("company") or {}
     desc = " ".join(html.unescape(re.sub("<[^>]+>", " ", job.get("description") or "")).split())
-    # Only explicit mandatory onsite attendance abroad is rejected before the
-    # textual gates. Tags and ambiguous format alone do not prove a blocker.
-    mandatory_site=re.search(r"(?:только|исключительно)\s+(?:работа\s+)?(?:в офисе|на объекте|на месте)|обязательн\w*\s+(?:личн\w*\s+)?присутствие\s+(?:в офисе|на объекте)|office only|must be on.site",desc,re.I)
-    # Negation, alternative/hybrid format and unspecified country are not a
-    # proven exclusion. Send these to full Decision rather than hard-reject.
-    ambiguous_site=re.search(r"удал[её]н|дистанцион|гибрид|remote|hybrid|\bnot\b|\bне\b",desc,re.I)
-    if area.get("countryIsoCode") not in (None,"","BY") and mandatory_site and not ambiguous_site:
+    if mandatory_abroad_site(desc,area.get("countryIsoCode")):
         return "outside",v
+
     if not desc:
         raise ValueError("missing description")
     pub = job.get("publicationTimeIso") or v.get("pub")
