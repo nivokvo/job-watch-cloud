@@ -113,6 +113,14 @@ def publish_shortlist(store,db,state,prior_ids,now=None):
             return False
         # All new dot_final candidates already survived the final Gemini gate.
         if reason=="dot_final":return True
+        # Explicit outage review: neither a successful text verdict nor a
+        # model score. The prescore path verified both Decision gates and
+        # bounded retry exhaustion. Normal review/TTL/letter safeguards remain.
+        if reason=="dot_text_unavailable":
+            from dot_review_handoff import is_stamp
+            timing=v.get("_timing") or {}
+            return (v.get("_text_missing_attempts")==2 and is_stamp(timing.get("full"))
+                    and "text" not in timing and not any(v.get(k) for k in ("_gemini","_check1","_check2")))
         c=v.get("_check2") or v.get("_check1") or {}
         return (c.get("block")=="none" and all(c.get(k) is True for k in ("skills_ok","time_ok","access_ok"))
                 and (c.get("a",0)>=8 or c.get("b",0)>=8 and c.get("auto",0)>=80))

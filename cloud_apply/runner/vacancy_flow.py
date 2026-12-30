@@ -507,7 +507,7 @@ def full_gate(db, w):
 
 def prescore(db,w):
     now=time.time()
-    rows=db.execute("""select id,data,p2,checked,retry from jobs where stage='prescore' and retry<=?
+    rows=db.execute("""select id,data,p1,p2,office,score,checked,retry from jobs where stage='prescore' and retry<=?
         order by coalesce(json_extract(data,'$._fast_until')>?,0) desc,p2 desc,checked limit 40""",
         (now,now)).fetchall()
     if not rows:
@@ -524,16 +524,48 @@ def prescore(db,w):
         for r,v in zip(rows,vs):
             vid=r["id"]
             decision=pre.get(vid)
-            if decision is None:
-                db.execute("update jobs set retry=? where id=? and stage='prescore' and data=?",
-                           (time.time()+180,vid,r["data"]))
+            if type(decision) is not bool:
+                # In the old pipeline an unavailable text prescore eventually
+                # handed the task to the final reviewer, not to the sender.
+                # Keep the existing retry/backoff first; after the second
+                # unsuccessful attempt, only a fully Decision-screened, fresh
+                # and never text-rejected posting may go to Dot review.
+                stored=json.loads(r["data"])
+                from dot_review_handoff import fresh,is_stamp
+                timing=stored.get("_timing") or {}
+                gate_vals=(r["p1"],r["p2"],r["office"])
+                desc=stored.get("desc")
+                eligible=(getattr(w,"DOT_FINAL_REVIEW",False) is True
+                    and all(type(x) in (float,int) and math.isfinite(x) and 0<=x<=1 for x in gate_vals)
+                    and gate_vals[0]>=w.DEC_S1 and gate_vals[1]>=w.DEC_S2 and gate_vals[2]<w.DEC_OFFICE
+                    and isinstance(desc,str) and 80<=len(desc)<12000 and bool(stored.get("company"))
+                    and fresh(stored,r["checked"],now) and is_stamp(timing.get("full"))
+                    and not mandatory_abroad_site(desc,stored.get("country"))
+                    and r["score"] is None and not any(stored.get(k) for k in ("_gemini","_check1","_check2","_prior_score","_prior_reason"))
+                    and "text" not in timing)
+                if eligible:
+                    attempts=stored.get("_text_missing_attempts",0)
+                    attempts=attempts+1 if type(attempts) is int and 0<=attempts<2 else 1
+                    stored["_text_missing_attempts"]=attempts
+                    if attempts>=2:
+                        stored.setdefault("_timing",{})["dot_pending"]=time.time()
+                        n+=db.execute("""update jobs set stage='review_needed',reason='dot_text_unavailable',
+                            score=NULL,retry=0,data=? where id=? and stage='prescore' and data=?""",
+                            (json.dumps(stored,ensure_ascii=False),vid,r["data"])).rowcount
+                        continue
+                    db.execute("update jobs set retry=?,data=? where id=? and stage='prescore' and data=?",
+                        (time.time()+180,json.dumps(stored,ensure_ascii=False),vid,r["data"]))
+                else:
+                    db.execute("update jobs set retry=? where id=? and stage='prescore' and data=?",
+                               (time.time()+180,vid,r["data"]))
                 continue
+            v.pop("_text_missing_attempts",None)
             v.pop("_gate_fit",None)
             v["_screened"]=time.time()
             v.setdefault("_timing",{})["text"]=time.time()
             n+=db.execute("update jobs set stage=?,retry=0,data=? where id=? and stage='prescore' and data=?",
                        ("shortlist" if decision else "pre_no",json.dumps(v,ensure_ascii=False),vid,r["data"])).rowcount
-    if not any(x is not None for x in pre.values()):
+    if not any(type(x) is bool for x in pre.values()):
         raise RuntimeError("no preliminary scores")
     return n
 
