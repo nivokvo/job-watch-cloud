@@ -35,6 +35,7 @@ USAGE_BASE={}
 COUNTERS=("backup","preferred","input_tokens","cached_input_tokens","output_tokens","reasoning_output_tokens","letters")
 DB = None
 REVIEW_TRACKED = {}
+SIGNAL_WORKER = None
 
 
 def rejected():
@@ -100,7 +101,10 @@ def checkpoint(db):
 def publish_dot_shortlist(db,state):
     def wake(candidates):
         try:
-            STATUS["dot_event"]=review_signal.notify(db,candidates)
+            if SIGNAL_WORKER is not None:
+                SIGNAL_WORKER.offer(candidates)
+            else:
+                STATUS["dot_event"]={"status":"disabled","new":0}
         except Exception:
             STATUS["dot_event"]={"status":"unavailable"}
     try:
@@ -149,7 +153,7 @@ def progress(db):
 
 
 def run(store):
-    global DB
+    global DB,SIGNAL_WORKER
     DB=store
     if not store.control().get("live"):
         raise RuntimeError("Not enabled")
@@ -225,6 +229,8 @@ def run(store):
     me=sys.modules[__name__]
     stop=threading.Event()
     shortlist_dirty=threading.Event()
+    if DOT_FINAL_REVIEW and os.environ.get("DOT_EVENT_GITHUB_TOKEN"):
+        SIGNAL_WORKER=review_signal.SignalWorker(flow.database,lambda stats:STATUS.update(dot_event=stats))
     def task(fn,period):
         with flow.database() as db:
             while not stop.is_set():
@@ -313,6 +319,10 @@ def run(store):
             stop.set()
             for th in threads:
                 th.join(timeout=15)
-            checkpoint(db)
-            progress(db)
-            store.control(beat=beat if healthy else "retry",end=True)
+            try:
+                checkpoint(db)
+                progress(db)
+                store.control(beat=beat if healthy else "retry",end=True)
+            finally:
+                if SIGNAL_WORKER is not None:
+                    SIGNAL_WORKER.close(); SIGNAL_WORKER=None
