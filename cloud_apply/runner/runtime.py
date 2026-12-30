@@ -16,6 +16,7 @@ import candidate
 import core
 import vacancy_flow as flow
 import review_inbox
+import review_signal
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 import pick
@@ -93,13 +94,22 @@ def checkpoint(db):
     if DOT_FINAL_REVIEW and REVIEW_TRACKED:
         STATUS["review_inbox_acked"]=STATUS.get("review_inbox_acked",0)+review_inbox.ack_after_checkpoint(DB,db,REVIEW_TRACKED)
     if DOT_FINAL_REVIEW:
+        publish_dot_shortlist(db,a.read(a.STATE,{}))
+
+
+def publish_dot_shortlist(db,state):
+    def wake(candidates):
         try:
-            prior_ids,_,_=a.prior(sys.modules[__name__])
-            STATUS["dot_shortlist_count"]=review_inbox.publish_shortlist(DB,db,a.read(a.STATE,{}),prior_ids)
-            STATUS.pop("dot_shortlist_error",None)
+            STATUS["dot_event"]=review_signal.notify(db,candidates)
         except Exception:
-            # Missing review key/route is fail-closed: queue remains pending.
-            STATUS["dot_shortlist_error"]="unavailable"
+            STATUS["dot_event"]={"status":"unavailable"}
+    try:
+        prior_ids,_,_=a.prior(sys.modules[__name__])
+        STATUS["dot_shortlist_count"]=review_inbox.publish_shortlist(DB,db,state,prior_ids,notify=wake)
+        STATUS.pop("dot_shortlist_error",None)
+    except Exception:
+        # Shortlist survives event transport failure; periodic polling remains.
+        STATUS["dot_shortlist_error"]="unavailable"
 
 
 def poll_dot_review(db,state):
@@ -214,6 +224,7 @@ def run(store):
     a.LIVE.write_text("applications-only")
     me=sys.modules[__name__]
     stop=threading.Event()
+    shortlist_dirty=threading.Event()
     def task(fn,period):
         with flow.database() as db:
             while not stop.is_set():
@@ -221,6 +232,8 @@ def run(store):
                 delay=period
                 try:
                     done=fn(db,me)
+                    if DOT_FINAL_REVIEW and done and fn in (flow.review,flow.shortlist_tick):
+                        shortlist_dirty.set()
                     if fn is flow.prescore:
                         STATUS["prescored"]=STATUS.get("prescored",0)+done
                     if fn is flow.review:
@@ -277,16 +290,12 @@ def run(store):
                         STATUS["review_inbox"]={"error":"inbox_unavailable"}
                         dot_poll_period=120
                     last_dot_poll=now
-                if DOT_FINAL_REVIEW and now-last_dot_publish>=60:
-                    # Small, public-field-only shortlist publication is separate
-                    # from the heavier durable queue checkpoint. A later crash
-                    # cannot send a stale proposal: promotion rechecks current row.
-                    try:
-                        prior_ids,_,_=a.prior(me)
-                        STATUS["dot_shortlist_count"]=review_inbox.publish_shortlist(DB,db,state,prior_ids)
-                        STATUS.pop("dot_shortlist_error",None)
-                    except Exception:
-                        STATUS["dot_shortlist_error"]="unavailable"
+                if DOT_FINAL_REVIEW and (now-last_dot_publish>=60 or
+                        shortlist_dirty.is_set() and now-last_dot_publish>=5):
+                    # Publish promptly after final review, with existing periodic
+                    # fallback. Limit repeated updates; sender cadence unchanged.
+                    shortlist_dirty.clear()
+                    publish_dot_shortlist(db,state)
                     last_dot_publish=now
                 before=len(state["attempts"])
                 flow.send_next(db,me,state)

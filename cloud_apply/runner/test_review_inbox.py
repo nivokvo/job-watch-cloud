@@ -58,7 +58,7 @@ with tempfile.TemporaryDirectory() as d:
     ns=dict(write_usage=lambda db:events.append('usage'),sqlite3=sqlite3,gzip=gzip,DB=cs,
             save_state=lambda:events.append('state'),Path=lambda p:login,DOT_FINAL_REVIEW=True,
             REVIEW_TRACKED={RID:{'42'}},STATUS={},a=SimpleNamespace(prior=lambda w:(set(),[],set()),read=lambda *x:{},STATE='state'),
-            sys=__import__('sys'),__name__=__name__,review_inbox=SimpleNamespace(ack_after_checkpoint=lambda *x:events.append('ack') or 1,publish_shortlist=lambda *x:events.append('shortlist') or 0))
+            sys=__import__('sys'),__name__=__name__,review_inbox=SimpleNamespace(ack_after_checkpoint=lambda *x:events.append('ack') or 1),publish_dot_shortlist=lambda *x:events.append('shortlist'))
     exec(compile(ast.Module(body=[fn],type_ignores=[]),'checkpoint-test','exec'),ns)
     with sqlite3.connect(':memory:') as checkpoint_db:
         checkpoint_db.execute('create table example(id int)')
