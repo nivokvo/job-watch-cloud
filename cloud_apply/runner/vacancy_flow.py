@@ -600,8 +600,12 @@ def review(db, w, model=None):
                 elif candidate.valid_letter(d["letter"], v):
                     stage = "ready"
                     v["_proposal"] = d
-            if stage=="gpt_no" and d["score"]>=6 and reason in (
-                    "unverified","employer_request","age_or_demand","manual","identical"):
+            # A high-fit but ambiguous rating must be surfaced for review, not
+            # silently finalized as a rejection. It cannot produce a proposal.
+            ambiguous = reason == "unclear" and (d.get("track") == "A" or (
+                d.get("track") == "B" and d.get("auto_pct", 0) >= 80))
+            if stage=="gpt_no" and d["score"]>=6 and (ambiguous or reason in (
+                    "unverified","employer_request","age_or_demand","manual","identical")):
                 stage = "review_needed"
             v["_track"]=d.get("track","skip")
             v["_auto_pct"]=d.get("auto_pct")
