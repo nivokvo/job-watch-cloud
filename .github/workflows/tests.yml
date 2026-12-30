@@ -26,3 +26,4 @@ jobs:
           python -B runner/test_review_inbox.py
           python -B runner/test_scoped_shortlist.py
           python -B runner/test_employment_letter.py
+          python -B runner/test_review_signal.py

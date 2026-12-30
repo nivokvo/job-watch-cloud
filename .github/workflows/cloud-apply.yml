@@ -39,6 +39,7 @@ jobs:
           python -B cloud_apply/runner/test_review_inbox.py
           python -B cloud_apply/runner/test_scoped_shortlist.py
           python -B cloud_apply/runner/test_employment_letter.py
+          python -B cloud_apply/runner/test_review_signal.py
       - name: Install runtime
         run: |
           pip install -q patchright==1.61.2 cryptography==46.0.6
@@ -52,6 +53,7 @@ jobs:
           JOB_CHATGPT_BACKUP: ${{ secrets.JOB_CHATGPT_BACKUP }}
           CHECK_ONLY: ${{ inputs.dry }}
           DOT_FINAL_REVIEW: ${{ vars.DOT_FINAL_REVIEW }}
+          DOT_EVENT_GITHUB_TOKEN: ${{ secrets.DOT_EVENT_GITHUB_TOKEN }}
           TZ: Europe/Minsk
         run: |
           umask 077
