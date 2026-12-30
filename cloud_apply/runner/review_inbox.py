@@ -101,7 +101,7 @@ def ack_after_checkpoint(store,db,tracked):
     return count
 
 
-def publish_shortlist(store,db,state,prior_ids,now=None):
+def publish_shortlist(store,db,state,prior_ids,now=None,notify=None):
     """Publish only public posting fields, not profile/config/history."""
     from dot_review_handoff import candidate_batch
     now=time.time() if now is None else now
@@ -128,4 +128,6 @@ def publish_shortlist(store,db,state,prior_ids,now=None):
     candidates=[] if paused else candidate_batch(db,attempted,now=now,limit=12,prefilter=screened)
     payload=dict(as_of=now,paused=paused,candidates=candidates)
     store.publish_shortlist(payload,generated=int(now*1000))
+    if notify is not None and not paused:
+        notify(candidates)  # Only after successful publication; never a job send.
     return len(candidates)
