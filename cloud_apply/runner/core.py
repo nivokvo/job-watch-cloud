@@ -74,6 +74,30 @@ class D2Observation(dict):
         self.min_fit, self.office_limit = min_fit, office_limit
 
 
+def summary(v):
+    """Keep the original prefix, plus a bounded excerpt for late work conditions."""
+    d=v.get('desc') or ''
+    m=re.search(r'удал[её]н|дистанционн|из дома|remote|гибрид|офис|график',d[1500:],re.I)
+    if not m: return d[:1500]
+    start=max(1500,1500+m.start()-110)
+    return d[:1500]+(' … ' if start>1500 else '')+d[start:start+360]
+
+def constraints(v):
+    # A missing keyword never rejects the job. Limit extra input to relevant excerpts.
+    d=v.get('desc') or ''
+    hits=list(re.finditer(r'занятост|полн\w* (?:рабоч|день)|график|недел|час(?:а|ов)?\b|продаж|звон|обзвон|смен[ыау]|совмещ|студент|неполн|частичн|гибк|подработ|[2456][ /хx-]+[123]',d,re.I))
+    if not hits: return ''
+    if len(d)<=900: return d
+    spans=[]
+    for m in hits:
+        a,b=max(0,m.start()-110),m.end()+130
+        if spans and a<=spans[-1][1]: spans[-1]=(spans[-1][0],b)
+        else: spans.append((a,b))
+    text=" … ".join(d[a:b] for a,b in spans)
+    # Don't veto a role on a fragment if another scheduling option could be missing.
+    return text if len(text)<=1200 else ''
+
+
 def _decision_batch(vs, full, key):
     questions = {}
     for v in vs:
@@ -83,8 +107,17 @@ def _decision_batch(vs, full, key):
             questions[f"b{v['id']}"] = {"type":"noul","instructions":
                 "Составляют ли основную часть работы повторяемые операции над данными, файлами или документами с проверяемым результатом, которые кандидат сможет автоматизировать даже вне ИТ? "+line}
             questions[f"o{v['id']}"] = {"type":"noul","instructions":GATE_QO+OFFICE_POLICY+line}
+            if CONF.get("GATE_BLOCK") and (excerpt := constraints(v)):
+                questions[f"c{v['id']}"] = {"type":"noul","instructions":CONF["GATE_BLOCK"]+v["name"]+" | "+excerpt}
     body=json.dumps({"model":"gemini-decision-2","input":GATE_PROFILE+EXPERIENCE_CONTEXT,"questions":questions},ensure_ascii=False)
-    answers=_request_decision(body,key)
+    try:
+        answers=_request_decision(body,key)
+    except OSError as exc:
+        # Split oversized full-text batches only, never retry a quota denial.
+        if not full or len(vs)<2 or str(exc) not in ("400","413"):
+            raise
+        mid=len(vs)//2
+        return _decision_batch(vs[:mid],full,key) | _decision_batch(vs[mid:],full,key)
     scores={k:float(v["noul"]) for k,v in answers.items() if k in questions}
     for item in (vs if full else ()):
         if not isinstance(item, D2Observation):
@@ -96,8 +129,20 @@ def _decision_batch(vs, full, key):
         if "b"+suffix not in answers and all(k in scores and
                 type(answers[k]["noul"]) in (int, float) and 0 <= scores[k] <= 1 for k in (a, o)):
             item.missing_b = scores[a] >= item.min_fit and scores[o] < item.office_limit
-    return {int(k[1:]): ({"fit":max(val,scores["b"+k[1:]]),"office":scores.get("o"+k[1:])} if full else val)
-            for k,val in scores.items() if k.startswith("v") and (not full or "b"+k[1:] in scores)}
+    out={}
+    for k,val in scores.items():
+        if not k.startswith("v"):
+            continue
+        suffix=k[1:]
+        if not full:
+            out[int(suffix)]=val
+        elif "b"+suffix in scores:
+            row={"fit":max(val,scores["b"+suffix]),"office":scores.get("o"+suffix)}
+            conflict=scores.get("c"+suffix)
+            if conflict is not None and 0<=conflict<=1:
+                row["block"]=conflict
+            out[int(suffix)]=row
+    return out
 
 
 def dec_gate(vs, full=False):
@@ -111,10 +156,12 @@ def dec_gate(vs, full=False):
     if not keys:
         raise RuntimeError("no screening credentials")
     cap=8 if full else 100
+    if full and sum(len(v.get("desc") or "") for v in vs)>30000:
+        cap=4
     out={}
     for offset in range(0,len(vs),cap*len(keys)):
         wave=vs[offset:offset+cap*len(keys)]
-        width=min(len(keys),math.ceil(len(wave)/(8 if full else 20)))
+        width=min(len(keys),math.ceil(len(wave)/(cap if full else 20)))
         METRICS["parallel"]=max(METRICS["parallel"],width)
         with ThreadPoolExecutor(max_workers=width) as pool:
             jobs=[]
@@ -155,14 +202,15 @@ def _request_decision(body,key):
     return _google(body,key,"decisions").get("answers") or {}
 
 
-def _google(body,key,endpoint):
+def _google(body,key,endpoint,limit=None):
+    limit=limit or (18 if endpoint.startswith("models/") else 22)
     with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8") as header:
         header.write(f"x-goog-api-key: {key}\n")
         header.flush()
-        result=subprocess.run(["curl","-fsS","-m","18" if endpoint.startswith("models/") else "35","-X","POST",
+        result=subprocess.run(["curl","-fsS","-m",str(limit),"-X","POST",
             "https://generativelanguage.googleapis.com/v1beta/"+endpoint,
             "-H","@"+header.name,"-H","content-type: application/json","--data-binary","@-"],
-            input=body,capture_output=True,text=True,encoding="utf-8",timeout=42)
+            input=body,capture_output=True,text=True,encoding="utf-8",timeout=limit+10)
     if getattr(result,"returncode",0):
         # Count only a sanitized error category, never response bodies or headers.
         code=re.search(r"\b[45]\d{2}\b",result.stderr or "")
@@ -193,7 +241,8 @@ _TEXT_SCHEMA={
 
 def _text_batch(vs,key,*,recheck=False,final=False):
     schema=_TEXT_SCHEMA
-    prompt=CONF["MIDDLE_PROMPT"]+FORMAT_POLICY+EXPERIENCE_CONTEXT
+    middle=CONF.get("SOL_MIDDLE") if os.environ.get("JOB_SOL")=="1" else None
+    prompt=(middle or CONF["MIDDLE_PROMPT"])+FORMAT_POLICY+EXPERIENCE_CONTEXT
     if final:
         from shortlist import RULES, AUDIT
         schema=json.loads(json.dumps(schema))
@@ -207,19 +256,39 @@ def _text_batch(vs,key,*,recheck=False,final=False):
         prompt+=CONF["REVIEW_PROMPT"]
     fields=("name","exp","hours","formats","area","sal","req","resp_text","desc")
     data=[dict(i=i,**{k:v.get(k) for k in fields}) for i,v in enumerate(vs)]
+    paired=os.environ.get("JOB_SOL")=="1" and not final and not recheck
+    if paired:
+        for record,v in zip(data,vs):
+            record["desc"]=summary(v)
+            record["company"]=v.get("company","")
+    generation={"responseMimeType":"application/json","responseJsonSchema":schema,"temperature":0.1}
+    if not paired:
+        generation["thinkingConfig"]={"thinkingLevel":"minimal"}
     body=json.dumps({
         "systemInstruction":{"parts":[{"text":prompt}]},
         "contents":[{"role":"user","parts":[{"text":json.dumps(data,ensure_ascii=False)}]}],
-        "generationConfig":{"responseMimeType":"application/json","responseJsonSchema":schema,
-                            "temperature":0.1,"thinkingConfig":{"thinkingLevel":"minimal"}}},ensure_ascii=False)
-    model="gemini-3.1-flash-lite" if recheck else TEXT_MODEL
-    try:
-        response=_google(body,key,"models/"+model+":generateContent")
-    except OSError as exc:
-        if recheck or str(exc) not in ("500","502","503","504","timeout"):
-            raise
-        TEXT_STATS["alternate"]=TEXT_STATS.get("alternate",0)+1
-        response=_google(body,key,"models/gemini-3.1-flash-lite:generateContent")
+        "generationConfig":generation},ensure_ascii=False)
+    if paired:
+        urgent=any(v.get("_priority_until",0)>time.time() for v in vs)
+        models=("gemini-3.5-flash","gemini-3.8-flash","gemini-3.1-flash-lite")
+        for model in models:
+            limit=20 if urgent and model!=models[-1] else 70
+            try:
+                response=_google(body,key,"models/"+model+":generateContent",limit)
+                break
+            except OSError as exc:
+                if model==models[-1] or str(exc) not in ("400","404","500","502","503","504","timeout","network"):
+                    raise
+                TEXT_STATS["alternate"]=TEXT_STATS.get("alternate",0)+1
+    else:
+        model="gemini-3.1-flash-lite" if recheck else TEXT_MODEL
+        try:
+            response=_google(body,key,"models/"+model+":generateContent")
+        except OSError as exc:
+            if recheck or str(exc) not in ("500","502","503","504","timeout"):
+                raise
+            TEXT_STATS["alternate"]=TEXT_STATS.get("alternate",0)+1
+            response=_google(body,key,"models/gemini-3.1-flash-lite:generateContent")
     if len(response.get("candidates",[]))!=1:
         return {}
     result=response["candidates"][0]

@@ -29,6 +29,7 @@ jobs:
       - name: Test small categories
         run: |
           python -B cloud_apply/runner/test_paging.py
+          python -B cloud_apply/runner/test_pair_screen.py
           python -B cloud_apply/runner/test_batch.py
           python -B cloud_apply/runner/test_middle.py
           python -B cloud_apply/runner/test_fit.py
@@ -45,14 +46,14 @@ jobs:
           pip install -q patchright==1.61.2 cryptography==46.0.6
           python -m patchright install chromium > /dev/null
       - name: Install legacy final model clients
-        if: vars.DOT_FINAL_REVIEW != '1'
         run: npm install -g --silent @earendil-works/pi-coding-agent@1.3.0 @openai/codex@0.178.0
       - name: Check or run applications
         env:
           ASTRA_STORE: ${{ secrets.ASTRA_STORE }}
           JOB_CHATGPT_BACKUP: ${{ secrets.JOB_CHATGPT_BACKUP }}
           CHECK_ONLY: ${{ inputs.dry }}
-          DOT_FINAL_REVIEW: ${{ vars.DOT_FINAL_REVIEW }}
+          DOT_FINAL_REVIEW: "0"
+          JOB_SOL: "1"
           DOT_EVENT_GITHUB_TOKEN: ${{ secrets.DOT_EVENT_GITHUB_TOKEN }}
           TZ: Europe/Minsk
         run: |

@@ -3,6 +3,7 @@
 import html
 import json
 import math
+import os
 import re
 import sqlite3
 import subprocess
@@ -79,6 +80,12 @@ def ingest(db, rows, source, *, feed_kind=None):
             until=fresh_deadline(data.get("pub"),now)
             if until:
                 data.update(_fast_until=until,_discovered=now)
+            # Ranking is independent of the existing short sender cooldown window.
+            posted=data.get("publication_ts")
+            count=data.get("resp")
+            if (type(posted) in (float,int) and -60<=now-posted<10800
+                    and (count is None or type(count) is int and 0<=count<10)):
+                data["_priority_until"]=posted+10800
             # Observed timestamps only, not a claim about when the site first
             # made a vacancy visible. Preserve the initial snapshot on re-scan.
             trace=v.get("_feed_timing")
@@ -179,7 +186,7 @@ def gate(db, decide, threshold, limit=100, source=None):
         sql += " and source=?"
         args.append(source)
     rows = db.execute(
-        sql + " order by json_extract(data,'$._fast_until') desc,seen>0 desc,source='pending' desc,first limit ?", [*args, limit]
+        sql + " order by coalesce(json_extract(data,'$._priority_until')>?,0) desc,json_extract(data,'$._fast_until') desc,seen>0 desc,source='pending' desc,first limit ?", [*args,args[0],limit]
     ).fetchall()
     if not rows:
         return 0
@@ -440,7 +447,9 @@ def details(db, w, limit=4, delay=time.sleep, reader=refresh):
         for group in (recent,backlog):
             if i < len(group) and len(rows)<limit:
                 rows.append(group[i])
-    urgent=db.execute(q+"first>? and json_extract(data,'$._fast_until')>? order by p1 desc,first limit ?",(now,now-970,now,limit)).fetchall()
+    urgent=db.execute(q+"""(json_extract(data,'$._priority_until')>? or json_extract(data,'$._fast_until')>?)
+        order by coalesce(json_extract(data,'$._priority_until')>?,0) desc,p1 desc,first limit ?""",
+        (now,now,now,now,limit)).fetchall()
     top_ids={r["id"] for r in urgent}
     rows=(urgent+[r for r in rows if r["id"] not in top_ids])[:limit]
     denials = get(db,"denials",0)
@@ -503,8 +512,8 @@ def details(db, w, limit=4, delay=time.sleep, reader=refresh):
 
 def full_gate(db, w):
     rows = db.execute(
-        "select id,data,p1,reason,retry,checked from jobs where stage='full' and retry<=? order by json_extract(data,'$._fast_until') desc,seen>0 desc,checked limit 40",
-        (time.time(),),
+        "select id,data,p1,reason,retry,checked from jobs where stage='full' and retry<=? order by coalesce(json_extract(data,'$._priority_until')>?,0) desc,json_extract(data,'$._fast_until') desc,seen>0 desc,checked limit 40",
+        (time.time(),time.time()),
     ).fetchall()
     if not rows:
         return 0
@@ -544,9 +553,14 @@ def full_gate(db, w):
                 move(db, r["id"], "full", "incomplete", retry=time.time() + 180)
                 continue
             stage = "gpt" if p >= w.DEC_S2 and o < w.DEC_OFFICE else "gemini_full_no"
+            conflict=x.get("block")
+            if type(conflict) in (float,int) and .97<=conflict<=1:
+                stage="gemini_full_no"
             if stage=="gpt" and getattr(w,"USE_PRESCORE",False) is True:
                 stage="prescore"
             v=json.loads(r["data"]);v.setdefault("_timing",{})["full"]=time.time()
+            if conflict is not None:
+                v["_constraint_score"]=conflict
             move(db, r["id"], stage, p2=p, office=o,data=json.dumps(v,ensure_ascii=False))
     if observed:  # Single filter thread, only after commit. Count attempts, not unique jobs.
         w.core.METRICS["d2_repeat_strong_missing_b"] += observed
@@ -556,16 +570,22 @@ def full_gate(db, w):
 def prescore(db,w):
     now=time.time()
     rows=db.execute("""select id,data,p1,p2,office,score,checked,retry from jobs where stage='prescore' and retry<=?
-        order by coalesce(json_extract(data,'$._fast_until')>?,0) desc,p2 desc,checked limit 40""",
-        (now,now)).fetchall()
+        order by coalesce(json_extract(data,'$._priority_until')>?,0) desc,coalesce(json_extract(data,'$._fast_until')>?,0) desc,p2 desc,checked limit 40""",
+        (now,now,now)).fetchall()
     if not rows:
         return 0
     # Split timed-out batches to avoid losing the same group on a long posting.
     if rows[0]["retry"]>0:
         rows=rows[:4]
     vs=[dict(json.loads(r["data"]),_gate_fit=r["p2"] or 0) for r in rows]
-    if len(rows)<8 and all(now-r["checked"]<20 for r in rows) and not any(v.get("_fast_until",0)>now for v in vs):
+    if len(rows)<8 and all(now-r["checked"]<20 for r in rows) and not any(max(v.get("_priority_until",0),v.get("_fast_until",0))>now for v in vs):
         return 0
+    paired=os.environ.get("JOB_SOL")=="1"
+    if paired and vs[0].get("_priority_until",0)>now:
+        # A slow archive call must not hold up the urgent group at the join.
+        n=min(8,sum(v.get("_priority_until",0)>now for v in vs))
+        if n:
+            rows,vs=rows[:n],vs[:n]
     pre=w.core.prescore(w.DB,vs)
     n=0
     with db:
@@ -612,7 +632,7 @@ def prescore(db,w):
             v["_screened"]=time.time()
             v.setdefault("_timing",{})["text"]=time.time()
             n+=db.execute("update jobs set stage=?,retry=0,data=? where id=? and stage='prescore' and data=?",
-                       ("shortlist" if decision else "pre_no",json.dumps(v,ensure_ascii=False),vid,r["data"])).rowcount
+                       (("gpt" if paired else "shortlist") if decision else "pre_no",json.dumps(v,ensure_ascii=False),vid,r["data"])).rowcount
     if not any(type(x) is bool for x in pre.values()):
         raise RuntimeError("no preliminary scores")
     return n
@@ -678,12 +698,12 @@ def review(db, w, model=None):
     now = time.time()
     ids, names, letters = a.prior(w)
     q = "select id,data,checked from jobs where stage='gpt' and "
-    recent = db.execute(q + "seen>0 order by coalesce(json_extract(data,'$._fast_until')>?,0) desc,p2 desc,checked limit 15",(now,)).fetchall()
+    recent = db.execute(q + "seen>0 order by coalesce(json_extract(data,'$._priority_until')>?,0) desc,coalesce(json_extract(data,'$._fast_until')>?,0) desc,p2 desc,checked limit 15",(now,now)).fetchall()
     history = db.execute(q+"seen=0 order by p2 desc,checked limit 15").fetchall()
     # Full briefs are unchanged. Batch older roles; never wait on a new one.
     urgent=sum(a.is_new(json.loads(r["data"]),now) for r in recent)
-    batch=15
-    take = min(len(recent), max(urgent,8,batch-len(history)))
+    batch=5 if os.environ.get("JOB_SOL")=="1" else 15
+    take = min(batch,len(recent), max(urgent,(batch+1)//2,batch-len(history)))
     original = {r["id"]:r["data"] for r in recent+history}
     group = []
     with db:
@@ -708,7 +728,7 @@ def review(db, w, model=None):
                 moved+=db.execute("""update jobs set stage='review_needed',reason='dot_final',retry=0,
                      data=json_set(data,'$._timing.dot_pending',?) where id=? and stage='gpt' and data=?""",(now,v["id"],original[v["id"]])).rowcount
         return moved
-    if (model is None and len(group)<batch and not any(a.is_new(v,now) for v in group)
+    if (model is None and os.environ.get("JOB_SOL")!="1" and len(group)<batch and not any(a.is_new(v,now) for v in group)
             and all(now-v.get("_screened",0)<300 for v in group)):
         return 0
     if model is not None:
@@ -719,7 +739,10 @@ def review(db, w, model=None):
         for v, d in zip(group, results):
             stage = "gpt_no"
             reason = d["reason"]
-            if reason == "draft":
+            if reason=="pending_letter" and os.environ.get("JOB_SOL")=="1":
+                stage="ready"
+                v["_proposal"]=d
+            elif reason == "draft":
                 if not w.pick.verdict(v, d)[0]:
                     reason = "age_or_demand"
                 elif d["letter"] in letters:
@@ -777,7 +800,7 @@ def send_next(db, w, state, reader=refresh):
         return
     r = db.execute(
         """select id,data,score,checked from jobs where stage='ready'
-           order by coalesce(json_extract(data,'$._fast_until')>?,0) desc,score desc,reviewed limit 1""",(now,)
+           order by coalesce(json_extract(data,'$._priority_until')>?,0) desc,coalesce(json_extract(data,'$._fast_until')>?,0) desc,score desc,reviewed limit 1""",(now,now)
     ).fetchone()
     if not r:
         return
@@ -787,14 +810,15 @@ def send_next(db, w, state, reader=refresh):
     d = v.pop("_proposal")
     vid = str(v["id"])
     ids, names, letters = a.prior(w)
-    if vid in ids or vid in state["attempts"] or a.key(v) in names or d["letter"] in letters:
+    pending_letter = os.getenv("JOB_SOL")=="1" and d.get("reason")=="pending_letter"
+    if vid in ids or vid in state["attempts"] or a.key(v) in names or (not pending_letter and d.get("letter") in letters):
         with db:
             move(db, r["id"], "duplicate")
         return
     if (
         d.get("track") not in ("A","B")
         or (d.get("track")=="B" and d.get("auto_pct",0)<80)
-        or not candidate.valid_letter(d["letter"], v)
+        or (not pending_letter and not candidate.valid_letter(d.get("letter",""), v))
         or d.get("model") != candidate.ROUTE
         or d["score"] != r["score"]
         or not (d.get("generator") in (candidate.MODEL,candidate.BACKUP)
@@ -851,6 +875,27 @@ def send_next(db, w, state, reader=refresh):
         with db:
             move(db, r["id"], "manual", "ineligible")
         return
+    if os.getenv("JOB_SOL")=="1":
+        gate=w.coordination(current)
+        if gate["reason"]=="duplicate":
+            with db: move(db,r["id"],"duplicate","shared_attempt")
+            return
+        if gate["reason"]!="ready":
+            return
+        if pending_letter:
+            try:
+                d=candidate.compose_now(current,d)
+            except Exception:
+                with db: move(db,r["id"],"manual","draft_error")
+                return
+            if (d.get("reason")!="draft" or not candidate.valid_letter(d.get("letter",""),current)
+                or d["letter"] in letters or not w.pick.verdict(current,d)[0]):
+                with db: move(db,r["id"],"manual","draft_check")
+                return
+            with db:
+                v["_proposal"]=d
+                db.execute("update jobs set data=?,score=? where id=? and stage='ready'",
+                           (json.dumps(v,ensure_ascii=False),d["score"],r["id"]))
     outcome = a.submit(w, state, current, d)
     if vid in state["attempts"]:
         with db:

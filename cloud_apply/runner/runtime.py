@@ -11,6 +11,7 @@ import threading
 import time
 
 import applications as a
+import pairing
 import browser
 import candidate
 import core
@@ -62,6 +63,12 @@ def log(*args):
 def save_state():
     current={name:Path(name).read_text() for name in FILES}
     DB.put("state",gzip.compress(json.dumps(current,ensure_ascii=False).encode(),compresslevel=3))
+
+
+def coordination(v, op="status"):
+    if os.getenv("JOB_SOL")!="1":
+        return {"reason":"ready","granted":True}
+    return pairing.cloud(DB,op,v)
 
 
 def run_apply(v,d,path):
@@ -171,7 +178,7 @@ def run(store,*,event_token=None):
         core.tg("На rabota.by появилась капча. Отправка приостановлена, очередь сохранена." if status=="captcha" else "Облачные отклики остановлены. Площадка не подтвердила вход.")
         return
     store.put("login",Path("login.json").read_bytes())
-    if not DOT_FINAL_REVIEW:
+    if not DOT_FINAL_REVIEW and os.getenv("JOB_SOL")!="1":
         original=candidate.pi_chatgpt
         def score(*args,**kwargs):
             before=Path("pi/auth.json").read_bytes()
@@ -266,9 +273,12 @@ def run(store,*,event_token=None):
     dot_poll_period=30
     with flow.database() as db:
         try:
-            while time.monotonic()-start<32*60:
+            while time.monotonic()-start<32*60-int(os.getenv("STANDBY_SECONDS","0")):
+                if os.getenv("JOB_SOL")=="1" and time.monotonic()-last_beat>10 and pairing.cloud(store)["owner"]!="cloud":
+                    print("Primary returned; checkpointing",flush=True)
+                    break
                 now=time.monotonic()
-                if now-last_beat>45:
+                if now-last_beat>12:
                     progress(db)
                     # A quota wait must never terminate collection or other workers.
                     healthy=all(time.time()-STATUS.get(k,0)<360 for k in ("BY","REMOTE","filter_tick","details","catalog_tick"))

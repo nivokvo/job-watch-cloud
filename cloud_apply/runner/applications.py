@@ -147,6 +147,8 @@ def submit(w, state, v, d):
     ids, names, letters = prior(w)
     if vid in ids or key(v) in names or d["letter"] in letters:
         return
+    if os.getenv("JOB_SOL")=="1" and not w.coordination(v,"claim")["granted"]:
+        return
     path = ROOT / f"letter-{vid}.txt"
     path.write_text(d["letter"])
     # Записываем попытку до внешнего действия. Не повторяем отправку при неопределённом исходе.
