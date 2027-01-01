@@ -28,3 +28,23 @@ def request(base, access, side, op="status", v=None, **options):
 
 def cloud(store, op="status", v=None, **options):
     return request(store.base, store.access, "cloud", op, v, **options)
+
+
+def import_primary(store, flow, db):
+    import time
+    rows = json.loads(store.get("mac-work"))
+    if 0 <= time.time()-rows["at"] < 86400:
+        # Public fields must pass the entire pipeline again, including refresh.
+        with db:
+            return flow.ingest(db, rows["rows"], "pending")
+    return 0
+
+
+def export_pending(store, flow, db):
+    import time
+    rows = db.execute("""select data from jobs
+        where stage in ('ready','gpt','prescore','full','details','gemini')
+        order by stage='ready' desc, first desc limit 80""")
+    pending = [{k:v[k] for k in flow.FIELDS if k in v}
+               for v in (json.loads(row[0]) for row in rows)]
+    store.put("cloud-work",json.dumps(dict(at=time.time(),rows=pending)).encode())

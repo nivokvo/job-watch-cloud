@@ -54,3 +54,21 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, JOB_SOL="1"):
         1:"gemini_full_no",2:"gpt",3:"gpt",4:"prescore"}
     db.close()
 print("PASS: priority, full gate, optional evidence, bounded excerpts and timeout fallback to final review")
+
+import pairing
+class MemoryStore:
+    def get(self,name):
+        return json.dumps({"at":time.time(),"rows":[{"id":123,"name":"Fixture","company":"Demo"}]}).encode()
+    def put(self,name,body):
+        assert name=="cloud-work"
+        self.data=json.loads(body)
+
+store=MemoryStore()
+with flow.database(":memory:") as db:
+    pairing.import_primary(store,flow,db)
+    pairing.import_primary(store,flow,db)
+    assert db.execute("select count(*) from jobs where stage='gemini'").fetchone()[0]==1
+    db.execute("""update jobs set data=json_set(data,'$._proposal','private')""")
+    pairing.export_pending(store,flow,db)
+    assert store.data["rows"]==[{"id":123,"name":"Fixture","company":"Demo"}]
+print("PASS: handoff sends only public fields and rechecks once")

@@ -97,6 +97,8 @@ def checkpoint(db):
         db.backup(copy)
         DB.put("queue",gzip.compress(copy.serialize(),compresslevel=3))
     save_state()
+    if os.getenv("JOB_SOL")=="1":
+        pairing.export_pending(DB,flow,db)
     DB.put("login",Path("login.json").read_bytes())
     # Only acknowledge review delivery after successful durable queue+state save.
     if DOT_FINAL_REVIEW and REVIEW_TRACKED:
@@ -232,6 +234,8 @@ def run(store,*,event_token=None):
                     review_inbox.write_run_config(candidate.CONF,merged)
                     REVIEW_TRACKED.update(tracked)
             flow.reviewed_matches(db,state,candidate)
+        if os.getenv("JOB_SOL")=="1":
+            STATUS["imported"]=pairing.import_primary(store,flow,db)
     a.LIVE.write_text("applications-only")
     me=sys.modules[__name__]
     stop=threading.Event()
@@ -268,6 +272,7 @@ def run(store,*,event_token=None):
     for th in threads:
         th.start()
     start=time.monotonic()
+    beat="starting"
     healthy=False
     last_beat=last_copy=last_dot_poll=last_dot_publish=float("-inf")
     dot_poll_period=30
@@ -275,6 +280,8 @@ def run(store,*,event_token=None):
         try:
             while time.monotonic()-start<32*60-int(os.getenv("STANDBY_SECONDS","0")):
                 if os.getenv("JOB_SOL")=="1" and time.monotonic()-last_beat>10 and pairing.cloud(store)["owner"]!="cloud":
+                    healthy=True
+                    beat="healthy"
                     print("Primary returned; checkpointing",flush=True)
                     break
                 now=time.monotonic()
