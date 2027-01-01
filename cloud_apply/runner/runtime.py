@@ -97,8 +97,6 @@ def checkpoint(db):
         db.backup(copy)
         DB.put("queue",gzip.compress(copy.serialize(),compresslevel=3))
     save_state()
-    if os.getenv("JOB_SOL")=="1":
-        pairing.export_pending(DB,flow,db)
     DB.put("login",Path("login.json").read_bytes())
     # Only acknowledge review delivery after successful durable queue+state save.
     if DOT_FINAL_REVIEW and REVIEW_TRACKED:
@@ -326,6 +324,8 @@ def run(store,*,event_token=None):
                         return
                 if now-last_copy>240:
                     checkpoint(db)
+                    if os.getenv("JOB_SOL")=="1":
+                        pairing.export_pending(store,flow,db)
                     last_copy=now
                 time.sleep(2)
         finally:
@@ -334,6 +334,8 @@ def run(store,*,event_token=None):
                 th.join(timeout=15)
             try:
                 checkpoint(db)
+                if os.getenv("JOB_SOL")=="1":
+                    pairing.export_pending(store,flow,db)
                 progress(db)
                 store.control(beat=beat if healthy else "retry",end=True)
             finally:
