@@ -503,24 +503,44 @@ def details(db, w, limit=4, delay=time.sleep, reader=refresh):
 
 def full_gate(db, w):
     rows = db.execute(
-        "select id,data from jobs where stage='full' and retry<=? order by json_extract(data,'$._fast_until') desc,seen>0 desc,checked limit 40",
+        "select id,data,p1,reason,retry,checked from jobs where stage='full' and retry<=? order by json_extract(data,'$._fast_until') desc,seen>0 desc,checked limit 40",
         (time.time(),),
     ).fetchall()
     if not rows:
         return 0
+    batch = []
     try:
-        results = w.core.dec_gate([json.loads(r["data"]) for r in rows], full=True)
+        batch = [json.loads(r["data"]) for r in rows]
+        if (getattr(w, "DOT_FINAL_REVIEW", False) is True and getattr(w, "USE_PRESCORE", False) is True
+                and hasattr(w.core, "D2Observation")):
+            for i, r in enumerate(rows):
+                if (r["reason"] == "incomplete" and type(r["retry"]) in (int, float) and r["retry"] > 0
+                        and type(r["p1"]) in (int, float) and w.DEC_S1 <= r["p1"] <= 1
+                        and isinstance(batch[i], dict) and type(batch[i].get("id")) is int
+                        and batch[i]["id"] == r["id"] and not batch[i].get("_proposal")):
+                    batch[i] = w.core.D2Observation(batch[i], max(.75, w.DEC_S2), w.DEC_OFFICE)
+        results = w.core.dec_gate(batch, full=True)
     except RuntimeError:
         results = {}
+    observed = 0
     with db:
-        for r in rows:
-            if db.execute("select stage from jobs where id=?", (r["id"],)).fetchone()[0] != "full":
+        for i, r in enumerate(rows):
+            probe = bool(batch) and getattr(batch[i], "missing_b", False) is True
+            if probe:
+                stage, unchanged = db.execute(
+                    "select stage, data=? and p1 is ? and reason=? and retry=? and checked=? from jobs where id=?",
+                    (*r[1:], r["id"])).fetchone()
+            else:
+                stage = db.execute("select stage from jobs where id=?", (r["id"],)).fetchone()[0]
+            if stage != "full":
                 continue
             x = results.get(r["id"]) or {}
             p, o = x.get("fit"), x.get("office")
             if not all(
                 type(a) in (float, int) and math.isfinite(a) and 0 <= a <= 1 for a in (p, o)
             ):
+                if probe and unchanged:
+                    observed += 1
                 move(db, r["id"], "full", "incomplete", retry=time.time() + 180)
                 continue
             stage = "gpt" if p >= w.DEC_S2 and o < w.DEC_OFFICE else "gemini_full_no"
@@ -528,6 +548,8 @@ def full_gate(db, w):
                 stage="prescore"
             v=json.loads(r["data"]);v.setdefault("_timing",{})["full"]=time.time()
             move(db, r["id"], stage, p2=p, office=o,data=json.dumps(v,ensure_ascii=False))
+    if observed:  # Single filter thread, only after commit. Count attempts, not unique jobs.
+        w.core.METRICS["d2_repeat_strong_missing_b"] += observed
     return len(rows)
 
 

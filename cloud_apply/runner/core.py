@@ -61,8 +61,17 @@ from concurrent.futures import ThreadPoolExecutor
 import math
 
 _cursor = 0
-METRICS = {"parallel":0, "requests":0, "successes":0, "keys_used":0}
+METRICS = {"parallel":0, "requests":0, "successes":0, "keys_used":0, "d2_repeat_strong_missing_b":0}
 _successful = set()
+
+
+class D2Observation(dict):
+    # One Boolean per eligible retry. Attributes never enter JSON or the queue.
+    missing_b = False
+
+    def __init__(self, item, min_fit, office_limit):
+        super().__init__(item)
+        self.min_fit, self.office_limit = min_fit, office_limit
 
 
 def _decision_batch(vs, full, key):
@@ -77,6 +86,16 @@ def _decision_batch(vs, full, key):
     body=json.dumps({"model":"gemini-decision-2","input":GATE_PROFILE+EXPERIENCE_CONTEXT,"questions":questions},ensure_ascii=False)
     answers=_request_decision(body,key)
     scores={k:float(v["noul"]) for k,v in answers.items() if k in questions}
+    for item in (vs if full else ()):
+        if not isinstance(item, D2Observation):
+            continue
+        suffix = str(item["id"])
+        if sum(str(v["id"]) == suffix for v in vs) != 1:
+            continue  # Ambiguous question binding in this provider batch.
+        a, o = "v"+suffix, "o"+suffix
+        if "b"+suffix not in answers and all(k in scores and
+                type(answers[k]["noul"]) in (int, float) and 0 <= scores[k] <= 1 for k in (a, o)):
+            item.missing_b = scores[a] >= item.min_fit and scores[o] < item.office_limit
     return {int(k[1:]): ({"fit":max(val,scores["b"+k[1:]]),"office":scores.get("o"+k[1:])} if full else val)
             for k,val in scores.items() if k.startswith("v") and (not full or "b"+k[1:] in scores)}
 
